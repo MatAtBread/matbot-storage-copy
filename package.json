@@ -37,10 +37,10 @@
     "access": "public"
   },
   "peerDependencies": {
-    "@matatbread/matbot-plugin-api": "^0.5.0"
+    "@matatbread/matbot-plugin-api": "^0.5.3"
   },
   "devDependencies": {
-    "@matatbread/matbot-plugin-api": "^0.5.2",
+    "@matatbread/matbot-plugin-api": "^0.5.3",
     "@types/node": "^24.0.0",
     "typescript": "6.0.3"
   }
