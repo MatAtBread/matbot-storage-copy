@@ -7,7 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { locateTarget } from '../src/target.ts';
 
 async function project(): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), 'data-move-target-'));
+  const dir = await mkdtemp(join(tmpdir(), 'storage-copy-target-'));
   const pkg = join(dir, 'node_modules', '@x', 'store');
   await mkdir(join(pkg, 'src'), { recursive: true });
   await writeFile(join(pkg, 'package.json'), JSON.stringify({ name: '@x/store', type: 'module', exports: { '.': { import: './src/index.ts' } } }));

@@ -1,5 +1,5 @@
 {
-  "name": "@matatbread/matbot-data-move",
+  "name": "@matatbread/matbot-storage-copy",
   "matbotRuntime": [
     "node"
   ],
@@ -31,7 +31,7 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/MatAtBread/matbot-data-move.git"
+    "url": "git+https://github.com/MatAtBread/matbot-storage-copy.git"
   },
   "publishConfig": {
     "access": "public"

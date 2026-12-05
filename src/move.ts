@@ -8,7 +8,7 @@ import { documentHash, fileHash } from './hash.ts';
  * with the data it describes and is independent of which backend the data came from. Never copied: a
  * backend that was once a target and is now the source does not hand its ledger on.
  */
-export const LEDGER_NS = 'matbot-data-move';
+export const LEDGER_NS = 'matbot-storage-copy';
 const FILES_LEDGER = 'files';
 const nsLedger = (ns: string): string => `ns:${ns}`;
 
@@ -141,7 +141,7 @@ export async function assertDistinct(source: Source, target: StorageBackend): Pr
  * leaves every message that attached it pointing at nothing.
  */
 export async function keepsFileIds(files: FileStore): Promise<IdKeeping | undefined> {
-  const probe = `.matbot-data-move-probe-${crypto.randomUUID()}`;
+  const probe = `.matbot-storage-copy-probe-${crypto.randomUUID()}`;
   if (await probes(files, `${probe}-name`, `${probe}-id`)) return 'id';
   // A store from before `put` took an id ignores it, and keeps the name as the id if it keeps anything.
   if (await probes(files, probe, undefined)) return 'name';

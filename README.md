@@ -1,4 +1,4 @@
-# @matatbread/matbot-data-move
+# @matatbread/matbot-storage-copy
 
 Copy the items a running matbot's storage backend currently shows into another storage backend:
 every document namespace (sessions, settings, skills, triggers, whatever plugins keep) and every
@@ -19,19 +19,19 @@ because a loaded storage plugin is the backend already in use.
 
 ```yaml
 plugins:
-  - '@matatbread/matbot-data-move'
+  - '@matatbread/matbot-storage-copy'
 ```
 
 Node only.
 
-## The `data_move` tool
+## The `storage_copy` tool
 
 | Action | Purpose |
 |---|---|
-| `move` | Copy the current backend into `target` |
+| `copy` | Copy the current backend into `target` |
 | `status` | Whether a move is running, and the last move's report, including how a switch went |
 
-`move` parameters:
+`copy` parameters:
 
 | Parameter | Default | Meaning |
 |---|---|---|
@@ -42,7 +42,6 @@ Node only.
 | `files` | `true` | Copy files too |
 | `dryRun` | `false` | Decide and report everything; write nothing |
 | `switch` | `false` | Put the machine onto the target once the copy is complete (below) |
-| `persist` | `true` | With `switch`: once switched, ask the conversation to add the target to the configuration |
 
 The target is found by the host's own rules, through `PluginResolver.locate` where the host offers it: in a
 matbot source checkout that includes a plugin under `plugins/` named by its package name, exactly as
@@ -51,8 +50,8 @@ matbot source checkout that includes a plugin under `plugins/` named by its pack
 
 It is opened the same way the host opens a storage plugin at boot: its exported
 `plugin.storageBackend.open(dataDir)`. The plugin itself is not loaded, so none of its `setup()`
-runs. Opening it runs that package's code with matbot's full access, so every `move` passes through
-the permission gate (`data_move.move`, or `data_move.switch` when switching), keyed by the target.
+runs. Opening it runs that package's code with matbot's full access, so every `copy` passes through
+the permission gate (`storage_copy.copy`, or `storage_copy.switch` when switching), keyed by the target.
 
 ## Idempotent, and by content
 
@@ -62,7 +61,7 @@ Every item is compared by a **content hash** instead: a document's JSON, with ke
 `version` left out, or a file's bytes plus its metadata. An item whose hash already matches is never
 written. A second run copies exactly what changed since the first.
 
-The target keeps a small **ledger** in a namespace of its own (`matbot-data-move`). It records the
+The target keeps a small **ledger** in a namespace of its own (`matbot-storage-copy`). It records the
 hash each item was last synced at, so the next run can tell *which side* changed since then. The
 ledger is never copied on when that backend is later the source.
 
@@ -100,33 +99,45 @@ rather than by a list of packages. A target that fails the probe gets the docume
 
 ## Switching
 
-With `switch: true`, the copy runs first and the result is returned with `switch: { state: 'scheduled' }`.
-The swap itself happens at the machine's next quiescent edge: once the turn that asked for it, and
-every other running turn, has finished. At that edge, with entry to the machine barred, a final
-catch-up pass copies whatever was written after the copy read it. The target is then registered as
-the `StorageBackend`, and `status` reports `switched` with the catch-up's report.
+With `switch: true`, the copy runs first. Then storage-copy adds the target to the configuration itself,
+calling the host's `plugin` tool with `add` and the target spelled as you gave it, in the same turn. The
+`plugin.add` permission prompt is the question that decides the switch, asked while you are there to
+answer it:
+
+- **Declined** (or the add fails): `switch: { state: 'declined' }`. Nothing is scheduled and the
+  machine stays on the storage it was using. The copy stands, and a later move copies only what
+  changed.
+- **Accepted**: the plugin is added and loaded, and its own setup registers its backend, as every
+  storage plugin does. The result says `switch: { state: 'scheduled', by: 'plugin' }`. At the machine's
+  next quiescent edge, once every running turn has finished and with entry to the machine barred, a
+  final catch-up pass copies whatever was written after the copy read it, including the rest of the
+  conversation the move ran in. The host makes the plugin's swap after that pass has settled. `status`
+  then reports `switched` with the catch-up's report. The live backend is the plugin's own
+  registration, so the switch survives a restart and does not depend on storage-copy staying loaded.
 
 The switch is refused if anything failed, was left in conflict, or was not moved, so that nothing the
 machine relies on is left behind. Files must be moved for a switch, otherwise the machine would come
 up without its attachments.
 
-**A switch lasts until restart**, so once it has happened the conversation that asked for the move is
-asked to keep it. data-move submits a message to that conversation, which runs as a turn on the new
-backend and calls the host's `plugin` tool to add the target, spelled as you gave it. The `plugin.add`
-permission prompt appears in that conversation as usual. `persist: false` leaves this out, and
-`status` reports what happened under `switch.persist`. A turn is used because the switch happens at the
-quiescent edge, where nobody can be asked, and adding a plugin to the configuration is the host's
-business, behind its own gate. The boot opens the *first* storage plugin listed in `plugins:`, so
-remove any other storage plugin listed ahead of it.
+On a host with no `plugin` tool (an embedder, which has no configuration to keep a switch in), storage-copy
+registers the backend it copied into, **until restart only**. The result says `by: 'storage-copy'` with the
+reason under `temporary`. Anything written after that switch is only in the target, and a restart boots
+on the host's own backend without it. Do not unload storage-copy after such a switch either: unloading
+withdraws its registration and the machine reverts to its boot backend. Where a `plugin` tool exists
+there is no way to switch without adding the plugin: a switch nobody was asked about, which only a
+restart could undo, is not one a model should be able to make.
 
-Copying without `switch` and then running `plugin add` is **not** an exact copy. The added plugin
-registers its backend at once, and that swap lands at the quiescent edge after the `plugin add` turn.
-Everything written between the copy and that edge is in the old backend only. That includes the
-conversation the move ran in, whose turns write their session back after the copy has read it, so
-those turns disappear once the machine reads the copy. Switch first; the add that follows the switch is what keeps it. Without the add, the machine boots on
-the old backend, and anything written since the switch is only in the new one. For the same reason, do not unload this
-plugin after a switch: unloading withdraws its registration and the machine reverts to its boot
-backend.
+Only one storage backend is ever active. If `plugins:` already lists another storage plugin, remove it
+after the switch, so that the configuration names only the target.
+
+Do not run `plugin add` for the target yourself, before or after a move. That swap would land at the
+next quiescent edge without a catch-up pass. Everything written between the copy and that edge would
+then be in the old backend only, including the conversation's own turns, which write their session
+back after the copy has read it. `switch: true` is the way to move onto a backend.
+
+A move run from the HTTP tool endpoint (`POST /tools/storage_copy`) has nobody to ask, so the add falls
+to the permission policy's standing answers, and is otherwise declined. That endpoint does not hold
+the machine, so a turn running elsewhere can reach the edge while the move is still copying.
 
 ## Limits
 

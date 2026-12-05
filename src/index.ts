@@ -1,4 +1,4 @@
-import { PLUGIN_API_VERSION, currentPrincipal, onContextQuiesce, refusalMessage, runAs } from '@matatbread/matbot-plugin-api';
+import { PLUGIN_API_VERSION, currentPrincipal, invokeTool, onContextQuiesce, refusalMessage, runAs, toolResult } from '@matatbread/matbot-plugin-api';
 import type {
   MatbotMachine, MatbotPluginSpec, Principal, StorageBackend, Tool, ToolContext, ToolContract, ToolEvent, ToolResultOf,
 } from '@matatbread/matbot-plugin-api';
@@ -11,10 +11,10 @@ export type { MoveReport, NamespaceReport, FilesReport, Tally, Sample } from './
 
 declare module '@matatbread/matbot-plugin-api' {
   interface ToolContracts {
-    data_move:
+    storage_copy:
       | ToolContract<MoveResult, {
-          action: 'move'; target: string; dataDir?: string; conflicts?: ConflictPolicy;
-          namespaces?: string[]; files?: boolean; dryRun?: boolean; switch?: boolean; persist?: boolean;
+          action: 'copy'; target: string; dataDir?: string; conflicts?: ConflictPolicy;
+          namespaces?: string[]; files?: boolean; dryRun?: boolean; switch?: boolean;
         }>
       | ToolContract<{ running: boolean; last?: MoveResult }, { action: 'status' }>;
   }
@@ -24,23 +24,25 @@ declare module '@matatbread/matbot-plugin-api' {
  * What a switch came to. `scheduled` is all the move call itself can say: the swap is made at the
  * machine's next quiescent edge, which is after the turn that asked for it has finished. `status`
  * reports the rest.
+ *
+ * `declined` is a copy and no switch: adding the target to the configuration was refused, or failed, and a
+ * switch that a restart would quietly undo is not one to make — everything written after it would be left
+ * behind on the target.
  */
 export type SwitchState =
-  | { state: 'scheduled' }
+  | { state: 'scheduled'; by: SwitchedBy; temporary?: string }
   | { state: 'refused';   reason: string }
-  | { state: 'switched';  catchUp: MoveReport; catchUpMs: number; persist: PersistState }
+  | { state: 'declined';  reason: string }
+  | { state: 'switched';  by: SwitchedBy; catchUp: MoveReport; catchUpMs: number; temporary?: string; problem?: string }
   | { state: 'abandoned'; reason: string; catchUp?: MoveReport };
 
 /**
- * Whether the conversation was asked to keep the switch past a restart. A switch is a registration, which
- * the configuration knows nothing of, and adding the plugin to the configuration is the host's `plugin`
- * tool's to do, behind its own gate. So it is asked as a robo-submit in the conversation that asked for the
- * move: the edge has no one to put the gate's question to, and the turn the robo-submit starts does.
+ * Whose registration the machine ends up on. `plugin`: the target was added to the configuration with the
+ * host's `plugin` tool, in the move's own turn, and its own setup registered its backend — so the switch
+ * survives a restart and does not depend on storage-copy staying loaded. `storage-copy`: storage-copy registered the
+ * backend it copied into, which lasts until restart (`temporary` says why it came to that).
  */
-export type PersistState =
-  | { state: 'asked';     traceId?: string }
-  | { state: 'off' }
-  | { state: 'not-asked'; reason: string };
+export type SwitchedBy = 'plugin' | 'storage-copy';
 
 export interface MoveResult extends MoveReport {
   target:    string;
@@ -50,8 +52,8 @@ export interface MoveResult extends MoveReport {
   switch?:   SwitchState;
 }
 
-type DataMoveAction =
-  | { action: 'move'; target: string; dataDir?: string; conflicts?: ConflictPolicy; namespaces?: string[]; files?: boolean; dryRun?: boolean; switch?: boolean; persist?: boolean }
+type StorageCopyAction =
+  | { action: 'copy'; target: string; dataDir?: string; conflicts?: ConflictPolicy; namespaces?: string[]; files?: boolean; dryRun?: boolean; switch?: boolean }
   | { action: 'status' };
 
 let machine: MatbotMachine | undefined;
@@ -78,115 +80,132 @@ async function* drain(source: Source, target: StorageBackend, opts: Parameters<t
 
 async function closeQuietly(target: StorageBackend): Promise<void> {
   try { await target.close?.(); }
-  catch (e) { console.error('[data-move] closing the target backend:', e instanceof Error ? e.message : e); }
+  catch (e) { console.error('[storage-copy] closing the target backend:', e instanceof Error ? e.message : e); }
+}
+
+async function catchUp(source: Source, target: StorageBackend, opts: Parameters<typeof move>[2]): Promise<{ report?: MoveReport; ms: number; problem?: string }> {
+  const started = Date.now();
+  let report: MoveReport | undefined;
+  for await (const ev of move(source, target, opts)) if (ev.type === 'done') report = ev.report;
+  const ms = Date.now() - started;
+  if (ms > BARRIER_MS) {
+    console.warn(`[storage-copy] the catch-up pass took ${ms}ms, longer than the machine's entry barrier; a write made to the old ` +
+                 `backend in the last ${ms - BARRIER_MS}ms of it may not be in the new one. To be sure, restart on the old ` +
+                 `backend and copy again: a copy only ever reads the backend in use.`);
+  }
+  const problem = report === undefined ? 'the catch-up pass produced no report' : complete(report);
+  return { ...(report !== undefined ? { report } : {}), ms, ...(problem !== undefined ? { problem: `catch-up: ${problem}` } : {}) };
+}
+
+function settle(): void {
+  pendingSwitch = undefined;
+  running = false;
 }
 
 /**
- * At the quiescent edge: a last pass for whatever was written after the move read it, then the swap. A
- * flusher that is still settling bars entry to the machine, and the `register` it makes stages a swap that
- * the very next sweep applies before anyone parked at the barrier is let in — so nothing is written to the
- * old backend between the catch-up and the swap, within the barrier's bound.
+ * At the quiescent edge, when storage-copy makes the switch itself: a last pass for whatever was written after
+ * the move read it, then the swap. A flusher that is still settling bars entry to the machine, and the
+ * `register` it makes stages a swap that the very next sweep applies before anyone parked at the barrier is
+ * let in — so nothing is written to the old backend between the catch-up and the swap, within the
+ * barrier's bound.
  */
-interface Persist { sessionId: string; specifier: string; path: string }
-
 async function switchOver(m: MatbotMachine, source: Source, target: StorageBackend, result: MoveResult, opts: Parameters<typeof move>[2],
-                          persist: Persist | undefined): Promise<void> {
-  const started = Date.now();
+                          temporary: string): Promise<void> {
   try {
-    let catchUp: MoveReport | undefined;
-    for await (const ev of move(source, target, opts)) if (ev.type === 'done') catchUp = ev.report;
-    const catchUpMs = Date.now() - started;
-    const reason = catchUp === undefined ? 'the catch-up pass produced no report' : complete(catchUp);
-    if (reason !== undefined || catchUp === undefined) {
-      result.switch = { state: 'abandoned', reason: `catch-up: ${reason}`, ...(catchUp !== undefined ? { catchUp } : {}) };
+    const c = await catchUp(source, target, opts);
+    if (c.problem !== undefined || c.report === undefined) {
+      result.switch = { state: 'abandoned', reason: c.problem ?? 'the catch-up pass produced no report', ...(c.report !== undefined ? { catchUp: c.report } : {}) };
       await closeQuietly(target);
       return;
     }
-    if (catchUpMs > BARRIER_MS) {
-      console.warn(`[data-move] the catch-up pass took ${catchUpMs}ms, longer than the machine's entry barrier; a write made to the old ` +
-                   `backend in the last ${catchUpMs - BARRIER_MS}ms of it may not be in the new one. To be sure, restart on the old ` +
-                   `backend and move again: a move only ever copies out of the backend in use.`);
-    }
     await m.register('StorageBackend', target);
-    const switched: SwitchState & { state: 'switched' } = { state: 'switched', catchUp, catchUpMs, persist: { state: 'off' } };
-    result.switch = switched;
-    // Not awaited: the robo-submit's turn takes the machine, which this flusher is holding. It runs once the
-    // swap staged above has applied, so on the new backend.
-    if (persist !== undefined) void askToPersist(m, persist).then(state => { switched.persist = state; });
+    result.switch = { state: 'switched', by: 'storage-copy', catchUp: c.report, catchUpMs: c.ms, temporary };
   } catch (e) {
     result.switch = { state: 'abandoned', reason: e instanceof Error ? e.message : String(e) };
     await closeQuietly(target);
   } finally {
-    pendingSwitch = undefined;
-    running = false;
+    settle();
   }
 }
 
-async function askToPersist(m: MatbotMachine, p: Persist): Promise<PersistState> {
-  // A `#` session is a door (the HTTP tool endpoint), not a conversation anybody reads.
-  if (p.sessionId.startsWith('#')) return { state: 'not-asked', reason: 'the move was not run from a conversation' };
-  const appender = m.SessionAppender;
-  if (appender === undefined) return { state: 'not-asked', reason: 'this machine cannot submit to a conversation' };
-  const text =
-    `This machine's storage has been switched onto the storage plugin "${p.specifier}" (${p.path}), as the data_move ` +
-    `call asked. The switch lasts until matbot restarts. To keep it, add that plugin to the configuration now: call ` +
-    `the plugin tool with action "add" and specifier "${p.specifier}", exactly as written here. Do not run data_move ` +
-    `again. If there is no plugin tool, say that the configuration must name "${p.specifier}" as its storage plugin ` +
-    `before the next restart, ahead of any other storage plugin it lists.`;
-  try {
-    const r = await appender.append(p.sessionId, [{
-      role: 'user', mode: 'queue', from: 'data-move, after the storage switch it was asked to make',
-      content: [{ type: 'text', text }],
-    }]);
-    return { state: 'asked', ...(r.traceId !== undefined ? { traceId: r.traceId } : {}) };
-  } catch (e) {
-    return { state: 'not-asked', reason: e instanceof Error ? e.message : String(e) };
-  }
+/**
+ * At the quiescent edge, when the target's own plugin makes the switch: adding it staged its backend, which
+ * the host swaps in as the LAST work of this edge, once this pass has settled — so the catch-up reads the
+ * outgoing backend while it is still open. The swap is the plugin's and goes ahead whatever this finds; a
+ * problem is reported, not acted on. The copy storage-copy opened is closed, the plugin having its own.
+ */
+async function catchUpForPlugin(m: MatbotMachine, source: Source, target: StorageBackend, result: MoveResult, opts: Parameters<typeof move>[2],
+                                added: string): Promise<void> {
+  let c: Awaited<ReturnType<typeof catchUp>> | undefined;
+  let failed: string | undefined;
+  try { c = await catchUp(source, target, opts); }
+  catch (e) { failed = e instanceof Error ? e.message : String(e); }
+  await closeQuietly(target);
+  // Registered while this edge is settling, so it runs at the sweep that follows, after the swap: the
+  // place to see whether one happened. A plugin that was already configured stages nothing.
+  onContextQuiesce(un => {
+    un();
+    try {
+      if (m.StorageBackend?.fileStore === source.fileStore) {
+        result.switch = { state: 'abandoned', reason: `the plugin tool answered "${added}", but no storage backend of its own came into force, so this machine stays where it was.` };
+      } else if (failed !== undefined || c?.report === undefined) {
+        result.switch = { state: 'abandoned', reason: `switched to the added plugin, but its catch-up pass failed: ${failed ?? 'no report'}. Move again from a restart on the old backend to be sure nothing was missed.` };
+      } else {
+        result.switch = { state: 'switched', by: 'plugin', catchUp: c.report, catchUpMs: c.ms, ...(c.problem !== undefined ? { problem: c.problem } : {}) };
+      }
+    } finally {
+      settle();
+    }
+  });
 }
 
 const description = `Copy the items the storage backend in use currently shows you — every document namespace and every file visible to whoever runs this — into another storage plugin's backend. Only ever reads the current backend.
 
+Two uses, chosen by switch:
+- Copy (the default: leave switch out). The data is copied and the machine stays on the storage it is using. This is what "move", "copy", "migrate", "export" or "back up my data to X" asks for.
+- Switch (switch: true). Copy, then change the storage this machine runs on to the target. Only when the person explicitly asks for that ("switch storage to X", "run on X from now on", "make X the storage backend"). Moving data to X does not say it.
+When unsure, copy: a later call with switch: true copies only what changed and then switches, whereas a switch cannot be taken back without the person.
+
 target: the storage plugin, as it would be named under plugins: (a package name such as @matatbread/matbot-storage-sqlite, or a path to one). It need not be loaded, and usually is not. dataDir: where it keeps its data; defaults to this installation's.
 
 Idempotent: items are compared by content hash, and one already matching is never rewritten, so running it again copies only what changed since. An item present on both sides with different content is resolved by conflicts:
-- latest (default): the side that changed since the last move wins; where both did, the newer updatedAt; otherwise it is left alone and reported as a conflict.
+- latest (default): the side that changed since the last copy wins; where both did, the newer updatedAt; otherwise it is left alone and reported as a conflict.
 - source: the current backend's copy overwrites the target's.
 - dest: the target's copy is kept.
 Nothing is ever deleted from the target. Files keep their ids, which session attachments depend on; a target whose file store cannot keep them gets documents only, and says so.
 
 dryRun: report what would happen and write nothing.
-switch: after copying, put the machine onto the target. It happens once the current turn has finished, after a final catch-up pass, and only if nothing failed or was left in conflict. It lasts until restart, so once it has happened this conversation is asked to add the target to the configuration with the plugin tool; persist: false leaves that out. 'status' reports how it went.`;
+switch: storage_copy adds the target with the plugin tool itself, which asks the person, and switches only if that is accepted; declined, it is a copy and the machine stays where it is. Never call the plugin tool to add the target yourself, before or after. The swap happens once the current turn has finished, after a final catch-up pass, and only if nothing failed or was left in conflict. A host with no plugin tool has no configuration to keep a switch in, and there it lasts until restart. 'status' reports how it went.`;
 
-const dataMoveTool: Tool<ToolResultOf<'data_move'>> = {
-  name: 'data_move',
+const storageCopyTool: Tool<ToolResultOf<'storage_copy'>> = {
+  name: 'storage_copy',
   description,
   inputSchema: {
     type: 'object',
     required: ['action'],
     properties: {
-      action:     { type: 'string', enum: ['move', 'status'] },
+      action:     { type: 'string', enum: ['copy', 'status'] },
       target:     { type: 'string', description: 'The storage plugin to copy into: a package name or a path.' },
       dataDir:    { type: 'string', description: 'The directory the target keeps its data in. Defaults to this installation\'s data directory.' },
       conflicts:  { type: 'string', enum: [...POLICIES], description: 'How to resolve an item whose content differs on the two sides. Default latest.' },
       namespaces: { type: 'array', items: { type: 'string' }, description: 'Only these document namespaces. Required when the current backend cannot list its own.' },
       files:      { type: 'boolean', description: 'Copy files as well as documents. Default true; a switch requires it.' },
       dryRun:     { type: 'boolean', description: 'Report what would be copied, and write nothing.' },
-      switch:     { type: 'boolean', description: 'Put the machine onto the target once the copy is complete.' },
-      persist:    { type: 'boolean', description: 'With switch: once switched, ask this conversation to add the target to the configuration. Default true.' },
+      switch:     { type: 'boolean', description: 'Default false: copy only, and the machine stays on its current storage. true only when the person explicitly asked to change this machine\'s storage to the target, not merely to move or copy data there.' },
     },
   },
   executor: {
-    async *execute(input: unknown, ctx: ToolContext): AsyncIterable<ToolEvent<ToolResultOf<'data_move'>>> {
-      const act = input as DataMoveAction;
+    async *execute(input: unknown, ctx: ToolContext): AsyncIterable<ToolEvent<ToolResultOf<'storage_copy'>>> {
+      const act = input as StorageCopyAction;
       const m = machine;
-      if (m === undefined) { yield { type: 'error', message: 'data-move is not set up.', failure: 'unavailable' }; return; }
+      if (m === undefined) { yield { type: 'error', message: 'storage-copy is not set up.', failure: 'unavailable' }; return; }
 
       switch (act.action) {
         case 'status':
           yield { type: 'result', value: { running, ...(last !== undefined ? { last } : {}) } };
           return;
 
-        case 'move': {
+        case 'copy': {
           const conflicts = act.conflicts ?? 'latest';
           if (!POLICIES.includes(conflicts)) { yield { type: 'error', message: `conflicts must be one of ${POLICIES.join(', ')}.`, failure: 'invalid' }; return; }
           const dataDir = act.dataDir ?? m.dataDir;
@@ -195,11 +214,10 @@ const dataMoveTool: Tool<ToolResultOf<'data_move'>> = {
           const dryRun = act.dryRun === true;
           if (act.switch === true) {
             if (dryRun) { yield { type: 'error', message: 'A dry run cannot switch.', failure: 'invalid' }; return; }
-            if (!files) { yield { type: 'error', message: 'A switch needs files moved too, or the machine would come up without its attachments.', failure: 'invalid' }; return; }
+            if (!files) { yield { type: 'error', message: 'A switch needs files copied too, or the machine would come up without its attachments.', failure: 'invalid' }; return; }
             if (m.isSubAgent()) { yield { type: 'error', message: 'A background job cannot switch storage: only its own process would move.', failure: 'denied' }; return; }
           }
-          if (act.persist !== undefined && act.switch !== true) { yield { type: 'error', message: 'persist applies to a switch only.', failure: 'invalid' }; return; }
-          if (running) { yield { type: 'error', message: 'A move is already running, or a switch is waiting for the machine to go quiet. See status.', failure: 'unavailable' }; return; }
+          if (running) { yield { type: 'error', message: 'A copy is already running, or a switch is waiting for the machine to go quiet. See status.', failure: 'unavailable' }; return; }
           const source = m.StorageBackend;
           if (source === undefined) { yield { type: 'error', message: 'There is no storage backend in use to copy from.', failure: 'unavailable' }; return; }
 
@@ -213,12 +231,13 @@ const dataMoveTool: Tool<ToolResultOf<'data_move'>> = {
           // standing answer, and a different package that merely shares a name is a different one.
           const named = located.spec === located.path ? `**${located.path}**` : `**"${located.spec}"** (${located.path})`;
           const decision = await ctx.gate({
-            gate:     act.switch === true ? 'switch' : 'move',
+            gate:     act.switch === true ? 'switch' : 'copy',
             subject:  located.path,
             label:    (dryRun ? `Compare the stored data with the storage plugin ${named}` :
-                       act.switch === true ? `Copy all stored data into the storage plugin ${named} and then switch this machine onto it` :
                        `Copy all stored data into the storage plugin ${named}`) +
-                      ` (data in ${dataDir})? Its package is loaded to do it, with matbot's full access.`,
+                      ` (data in ${dataDir})? Its package is loaded to do it, with matbot's full access.` +
+                      (act.switch !== true ? '' : m.tools.resolve('plugin') !== undefined ? ' Switching onto it is asked next, as adding the plugin.'
+                        : ' This machine is then switched onto it until restart.'),
             fallback: false,
           });
           if (!decision.allowed) { yield { type: 'error', message: refusalMessage(decision), failure: 'denied' }; return; }
@@ -241,17 +260,42 @@ const dataMoveTool: Tool<ToolResultOf<'data_move'>> = {
               if (reason !== undefined) {
                 result.switch = { state: 'refused', reason };
               } else {
-                result.switch = { state: 'scheduled' };
                 const t = target;
-                const persist = act.persist === false ? undefined : { sessionId: ctx.session.id, specifier: act.target, path: located.path };
+                const edgeOpts = { ...opts, signal: undefined };
                 // As the caller, so the catch-up sees what the move saw: what a backend shows may depend on
                 // the identity in force, and the edge runs under whoever's release reached it.
-                const cancel = onContextQuiesce(un => {
-                  un();
-                  return runAs(principal, () => switchOver(m, pinned, t, result, { ...opts, signal: undefined }, persist));
-                });
-                pendingSwitch = { cancel, target: t };
-                handedOver = true;
+                const atEdge = (work: () => Promise<void>): void => {
+                  const cancel = onContextQuiesce(un => { un(); return runAs(principal, work); });
+                  pendingSwitch = { cancel, target: t };
+                  handedOver = true;
+                };
+                // A switch nobody is asked about could not be taken back without a restart, so where a configuration
+                // can keep one, the add — and its question to the person — is the only way to switch. A host with no
+                // plugin tool (an embedder) has no configuration to keep it in.
+                const temporary = m.tools.resolve('plugin') === undefined ? 'this host has no plugin tool to add it to the configuration with' : undefined;
+                if (temporary !== undefined) {
+                  result.switch = { state: 'scheduled', by: 'storage-copy', temporary };
+                  atEdge(() => switchOver(m, pinned, t, result, edgeOpts, temporary));
+                } else {
+                  // Asked here, in the turn, where the person who asked for the move can answer — and before
+                  // anything is scheduled, so a refusal leaves nothing to undo.
+                  yield { type: 'progress', pct: 100, message: `Copied. Adding ${act.target} to the configuration, to switch onto it.` };
+                  let added: string | undefined;
+                  let declined: string | undefined;
+                  try {
+                    const r = await toolResult(invokeTool(m, 'plugin', { action: 'add', specifier: act.target }, ctx));
+                    added = typeof r === 'object' && r !== null && 'message' in r ? String((r as { message: unknown }).message) : JSON.stringify(r);
+                  } catch (e) {
+                    declined = e instanceof Error ? e.message : String(e);
+                  }
+                  if (declined !== undefined || added === undefined) {
+                    result.switch = { state: 'declined', reason: `adding the plugin did not go ahead (${declined ?? 'no answer'}), so this machine stays on its current storage. The copy stands, and a later copy brings over only what changed.` };
+                  } else {
+                    const a = added;
+                    result.switch = { state: 'scheduled', by: 'plugin' };
+                    atEdge(() => catchUpForPlugin(m, pinned, t, result, edgeOpts, a));
+                  }
+                }
               }
             }
             yield { type: 'result', value: result };
@@ -271,7 +315,7 @@ const dataMoveTool: Tool<ToolResultOf<'data_move'>> = {
         }
 
         default:
-          yield { type: 'error', message: `Unknown action "${(act as { action: unknown }).action}". Use move or status.`, failure: 'invalid' };
+          yield { type: 'error', message: `Unknown action "${(act as { action: unknown }).action}". Use copy or status.`, failure: 'invalid' };
       }
     },
   },
@@ -283,18 +327,19 @@ export const plugin: MatbotPluginSpec = {
     description: 'Copy the live storage backend\'s documents and files into another storage plugin\'s backend, idempotently, '
       + 'with a conflict policy; optionally switch the machine onto it.',
   },
-  tools: [dataMoveTool],
+  tools: [storageCopyTool],
   async setup(services: MatbotMachine): Promise<void> {
     machine = services;
   },
   async teardown(): Promise<void> {
-    // A switch not yet made is withdrawn with the plugin. One already made is the registry's: unloading
-    // this plugin withdraws its registration and the machine reverts to its boot backend.
+    // A switch not yet made is withdrawn with the plugin. One storage-copy made is the registry's: unloading
+    // this plugin withdraws its registration and the machine reverts to its boot backend. One the added
+    // plugin made is that plugin's, and unaffected.
     const pending = pendingSwitch;
     pendingSwitch = undefined;
     if (pending !== undefined) {
       pending.cancel();
-      if (last?.switch?.state === 'scheduled') last.switch = { state: 'abandoned', reason: 'data-move was unloaded before the machine went quiet' };
+      if (last?.switch?.state === 'scheduled') last.switch = { state: 'abandoned', reason: 'storage-copy was unloaded before the machine went quiet' };
       running = false;
       await closeQuietly(pending.target);
     }
