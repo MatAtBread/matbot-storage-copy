@@ -9,7 +9,8 @@ backend once the copy is complete.
 store interfaces. Usually that is everything it holds. A backend that shows different callers
 different data copies the caller's view, and the report names the caller.
 
-It only ever **reads** the backend in use, and it never deletes anything from the target.
+Of the backend in use it only ever **reads** the data; the one thing it writes there is its own identity
+(below). It deletes nothing from the target unless asked to (`deletions`).
 
 ## Install
 
@@ -40,6 +41,7 @@ Node only.
 | `conflicts` | `latest` | How an item that differs on the two sides is resolved (below) |
 | `namespaces` | all | Only these namespaces. Required if the current backend cannot list its own |
 | `files` | `true` | Copy files too |
+| `deletions` | `false` | Also delete from the target what was deleted at the source since the two last agreed (below) |
 | `dryRun` | `false` | Decide and report everything; write nothing |
 | `switch` | `false` | Put the machine onto the target once the copy is complete (below) |
 
@@ -51,7 +53,7 @@ matbot source checkout that includes a plugin under `plugins/` named by its pack
 It is opened the same way the host opens a storage plugin at boot: its exported
 `plugin.storageBackend.open(dataDir)`. The plugin itself is not loaded, so none of its `setup()`
 runs. Opening it runs that package's code with matbot's full access, so every `copy` passes through
-the permission gate (`storage_copy.copy`, or `storage_copy.switch` when switching), keyed by the target.
+the permission gate (`storage_copy.copy`; `storage_copy.copy-deleting` with `deletions`; `storage_copy.switch` when switching), keyed by the target.
 
 ## Idempotent, and by content
 
@@ -61,16 +63,30 @@ Every item is compared by a **content hash** instead: a document's JSON, with ke
 `version` left out, or a file's bytes plus its metadata. An item whose hash already matches is never
 written. A second run copies exactly what changed since the first.
 
-The target keeps a small **ledger** in a namespace of its own (`matbot-storage-copy`). It records the
-hash each item was last synced at, so the next run can tell *which side* changed since then. The
-ledger is never copied on when that backend is later the source.
+Each backend keeps a small **ledger** in a namespace of its own (`matbot-storage-copy`), which is never
+copied:
+
+- `self`: the backend's identity, a random id written the first time a copy reads from it or writes into
+  it. This is the one write a copy makes to the backend in use.
+- One document per namespace and one for files, per backend it has been synced with: the hash each item
+  had when the two last agreed, and when.
+
+Each entry records a moment both backends held that content, so the two backends' ledgers are baselines
+for each other. A copy from A into B reads B's ledger for A *and* A's ledger for B, and takes the later
+entry for each item. So the first copy **back** to where data came from already knows which side
+changed, instead of finding a conflict in every item with no `updatedAt`. A ledger kept with some other
+backend is never used: it says nothing about this pair.
+
+A ledger written before ledgers named their peer is taken as the target's own, as it was then, and
+replaced at the next copy. A backend cloned outside this plugin (a copied directory) carries its
+original's identity, and is given one of its own when a copy finds the two the same.
 
 ## Conflicts
 
 When the two sides hold different content for one id:
 
 - **`latest`** (default)
-  - The side that changed since the last move wins.
+  - The side that changed since the two last agreed wins, whichever way that copy went.
   - Where both changed, or the pair was never synced, the newer `updatedAt` wins. That works only when
     both copies carry one, as sessions, triggers and jobs do.
   - Otherwise the item is left alone and reported as a conflict. Settings documents and files carry
@@ -82,8 +98,21 @@ An item the target once had and has since deleted is restored by `source`, stays
 `dest`, and under `latest` stays deleted unless the source has changed since. If the source has
 changed, that is a conflict.
 
-An item deleted **at the source** is not deleted from the target. It is counted in the report as
-`goneFromSource`.
+An item deleted **at the source** since the two last agreed is counted in the report as `goneFromSource`.
+It is deleted from the target only with `deletions: true`, as the policy allows:
+
+- **`latest`**: deleted if the target has not changed it since; otherwise a conflict, and left.
+- **`source`**: deleted.
+- **`dest`**: kept.
+
+`conflicts: 'source'` with `deletions: true` makes the target an exact mirror of what the source shows,
+which is what a backup wants. A namespace the source has emptied is still visited, found through the
+ledgers. A document is deleted against the version just read, so an edit landing in between is reported
+as a failure rather than deleted. A copy that deletes is asked under its own gate,
+`storage_copy.copy-deleting`, so a standing answer for plain copies does not cover it.
+
+The ledger's namespace from before this plugin was renamed (`matbot-data-move`) is bookkeeping too, and is
+not copied.
 
 ## Files keep their ids
 

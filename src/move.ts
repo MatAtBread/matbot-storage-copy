@@ -1,18 +1,9 @@
 import type { FileHandle, FileStore, StorageBackend, Store } from '@matatbread/matbot-plugin-api';
-import { decide, syncedAfter, timeOf, type ConflictPolicy, type Outcome, type Side } from './decide.ts';
+import { decide, decideDeletion, syncedAfter, timeOf, type ConflictPolicy, type DeletionOutcome, type Outcome, type Side } from './decide.ts';
 import { documentHash, fileHash } from './hash.ts';
+import { FILES, identity, LEDGER_NS, Ledgers, nsKind, RETIRED_LEDGER_NS, type Entry } from './ledger.ts';
 
-/**
- * The target's own bookkeeping: one document per source namespace (`ns:<name>`) and one for files
- * (`files`), each mapping an item id to the hash it was last synced at. Kept IN the target, so it travels
- * with the data it describes and is independent of which backend the data came from. Never copied: a
- * backend that was once a target and is now the source does not hand its ledger on.
- */
-export const LEDGER_NS = 'matbot-storage-copy';
-const FILES_LEDGER = 'files';
-const nsLedger = (ns: string): string => `ns:${ns}`;
-
-interface LedgerDoc { id: string; version: string; entries: Record<string, string> }
+export { LEDGER_NS } from './ledger.ts';
 
 type Doc = { id: string; version: string };
 
@@ -47,6 +38,9 @@ export interface MoveOptions {
   /** Only these namespaces, or — for a source that cannot list its own — the namespaces to move. */
   namespaces?: readonly string[] | undefined;
   files:       boolean;
+  /** Delete from the target what was synced once and has since been deleted at the source, as far as
+   *  `conflicts` allows. Off, such an item is only counted (`goneFromSource`). */
+  deletions?:  boolean | undefined;
   signal?:     AbortSignal | undefined;
 }
 
@@ -61,9 +55,10 @@ export interface Tally {
   kept:      number;
   conflicts: Sample;
   failed:    Sample & { errors: string[] };
-  /** Synced once and since gone from the source. Never deleted from the target: a move copies, and an
-   *  item deleted at the source is reported, not propagated. */
+  /** Synced once and since gone from the source. Deleted from the target only with `deletions`. */
   goneFromSource: number;
+  /** Of those, deleted from the target. */
+  deleted:   number;
 }
 
 export interface NamespaceReport extends Tally { namespace: string }
@@ -89,6 +84,7 @@ function tally(): Tally {
     conflicts: { count: 0, ids: [] },
     failed: { count: 0, ids: [], errors: [] },
     goneFromSource: 0,
+    deleted: 0,
   };
 }
 
@@ -159,14 +155,6 @@ async function probes(files: FileStore, name: string, id: string | undefined): P
   finally { await files.delete(handle.id); }
 }
 
-async function readLedger(target: StorageBackend, id: string): Promise<LedgerDoc | null> {
-  return target.createStore<LedgerDoc>(LEDGER_NS).get(id);
-}
-
-async function writeLedger(target: StorageBackend, id: string, entries: Record<string, string>): Promise<void> {
-  await target.createStore<LedgerDoc>(LEDGER_NS).set(id, { id, version: crypto.randomUUID(), entries });
-}
-
 async function* allDocs<T extends Doc>(store: Store<T>): AsyncIterable<T> {
   let cursor: string | undefined;
   do {
@@ -183,30 +171,39 @@ function aborted(signal: AbortSignal | undefined): boolean {
 
 /**
  * Copy every namespace and every file of `source` into `target`, as far as `opts.conflicts` allows.
- * Reads the source only. Idempotent: an item whose content already matches is never rewritten, so a
- * second run copies exactly what changed since the first.
+ * Of the source's data it only reads; the one write there is its identity, once (see `ledger.ts`).
+ * Idempotent: an item whose content already matches is never rewritten, so a second run copies exactly
+ * what changed since the first.
  */
 export async function* move(source: Source, target: StorageBackend, opts: MoveOptions): AsyncGenerator<MoveEvent> {
   const report: MoveReport = { conflicts: opts.conflicts, dryRun: opts.dryRun, namespaces: [], files: { skipped: 'not requested' } };
   if (!opts.dryRun) await assertDistinct(source, target);
 
+  // A dry run mints nothing, so with no identities yet it decides from whatever ledger the target has.
+  const sourceId = await identity(source, !opts.dryRun);
+  const targetId = await identity(target, !opts.dryRun, sourceId);
+  const ledgers  = await Ledgers.load(source, target, { source: sourceId, target: targetId });
+
   let names = opts.namespaces !== undefined ? [...opts.namespaces] : await source.namespaces?.();
   if (names === undefined) {
     throw new Error('The current storage backend cannot list its namespaces, so pass `namespaces` naming the ones to move.');
   }
-  names = names.filter(n => n !== LEDGER_NS);
+  // A backend lists only namespaces holding something, so one emptied at the source since the last copy
+  // is found through the ledgers instead, or its deletions would never be seen.
+  if (opts.namespaces === undefined) names = [...new Set([...names, ...ledgers.namespaces()])].sort();
+  names = names.filter(n => n !== LEDGER_NS && n !== RETIRED_LEDGER_NS);
   const steps = names.length + (opts.files ? 1 : 0);
 
   for (const [i, ns] of names.entries()) {
     if (aborted(opts.signal)) { report.aborted = true; break; }
     const r: NamespaceReport = { namespace: ns, ...tally() };
     report.namespaces.push(r);
-    await moveNamespace(source, target, ns, r, opts);
+    await moveNamespace(source, target, ledgers, ns, r, opts);
     yield { type: 'progress', pct: Math.round(100 * (i + 1) / Math.max(steps, 1)), message: summary(ns, r) };
   }
 
   if (opts.files && report.aborted !== true) {
-    report.files = await moveFiles(source, target, opts);
+    report.files = await moveFiles(source, target, ledgers, opts);
     if (aborted(opts.signal)) report.aborted = true;
     yield { type: 'progress', pct: 100, message: 'skipped' in report.files ? `files: ${report.files.skipped}` : summary('files', report.files) };
   }
@@ -214,15 +211,15 @@ export async function* move(source: Source, target: StorageBackend, opts: MoveOp
 }
 
 function summary(what: string, t: Tally): string {
-  return `${what}: ${t.copied} copied, ${t.unchanged} unchanged, ${t.kept} kept, ${t.conflicts.count} conflicts, ${t.failed.count} failed`;
+  return `${what}: ${t.copied} copied, ${t.unchanged} unchanged, ${t.kept} kept, ${t.deleted} deleted, ${t.conflicts.count} conflicts, ${t.failed.count} failed`;
 }
 
-async function moveNamespace(source: Source, target: StorageBackend, ns: string, r: Tally, opts: MoveOptions): Promise<void> {
+async function moveNamespace(source: Source, target: StorageBackend, ledgers: Ledgers, ns: string, r: Tally, opts: MoveOptions): Promise<void> {
   const from = source.createStore<Doc>(ns);
   const to   = target.createStore<Doc>(ns);
-  const ledger  = await readLedger(target, nsLedger(ns));
-  const entries = { ...ledger?.entries };
+  const entries = ledgers.entries(nsKind(ns));
   const seen    = new Set<string>();
+  const now     = Date.now();
   let dirty = false;
 
   try {
@@ -231,7 +228,7 @@ async function moveNamespace(source: Source, target: StorageBackend, ns: string,
       seen.add(doc.id);
       try {
         const there  = await to.get(doc.id);
-        const synced = entries[doc.id];
+        const synced = entries[doc.id]?.hash;
         const s: Side = { hash: documentHash(doc), time: timeOf(doc) };
         const t: Side | undefined = there === null ? undefined : { hash: documentHash(there), time: timeOf(there) };
         const outcome = decide(s, t, synced, opts.conflicts);
@@ -243,20 +240,66 @@ async function moveNamespace(source: Source, target: StorageBackend, ns: string,
         }
         count(r, doc.id, outcome);
         const next = syncedAfter(outcome, s, synced);
-        if (next !== synced && next !== undefined) { entries[doc.id] = next; dirty = true; }
+        if (next !== synced && next !== undefined) { entries[doc.id] = { hash: next, at: now }; dirty = true; }
       } catch (e) {
         fail(r, doc.id, e);
       }
     }
-    for (const id of Object.keys(entries)) if (!seen.has(id)) r.goneFromSource++;
+    if (!aborted(opts.signal)) {
+      dirty = await settleGone(entries, seen, r, opts, async id => {
+        const there = await to.get(id);
+        return there === null ? null : {
+          hash: documentHash(there),
+          // Against the version just read, so an edit landing in between is reported rather than deleted.
+          remove: async () => { if (!(await to.delete(id, there.version))) throw new Error('the target copy changed during the move'); },
+        };
+      }) || dirty;
+    }
   } finally {
     // Also on an abort or a throw part-way: what was written is synced, and saying so spares the next run
     // treating each of those as a never-synced pair.
-    if (dirty && !opts.dryRun) await writeLedger(target, nsLedger(ns), entries);
+    if (dirty && !opts.dryRun) await ledgers.write(nsKind(ns), entries);
   }
 }
 
-async function moveFiles(source: Source, target: StorageBackend, opts: MoveOptions): Promise<FilesReport> {
+/** What a pass needs to know of a target item synced once and gone from the source since. */
+type Remaining = { hash: string; remove: () => Promise<void> } | null;
+
+/**
+ * Every ledger entry the source no longer has. Counted always; with `deletions`, deleted from the target
+ * as `decideDeletion` allows. An entry that names nothing on either side any more is dropped, whatever
+ * the option: there is no baseline left to keep. Returns whether the entries changed.
+ */
+async function settleGone(entries: Record<string, Entry>, seen: Set<string>, r: Tally, opts: MoveOptions,
+                          remaining: (id: string) => Promise<Remaining>): Promise<boolean> {
+  let dirty = false;
+  for (const [id, e] of Object.entries(entries)) {
+    if (seen.has(id)) continue;
+    if (aborted(opts.signal)) break;
+    r.goneFromSource++;
+    try {
+      const there = await remaining(id);
+      if (there === null) { delete entries[id]; dirty = true; continue; }
+      if (opts.deletions !== true) continue;
+      const outcome: DeletionOutcome = decideDeletion(there.hash, e.hash, opts.conflicts);
+      switch (outcome.action) {
+        case 'delete':
+          if (!opts.dryRun) await there.remove();
+          r.deleted++;
+          delete entries[id];
+          dirty = true;
+          break;
+        case 'keep':     r.kept++; break;
+        case 'conflict': note(r.conflicts, id); break;
+      }
+    } catch (err) {
+      fail(r, id, err);
+    }
+  }
+  return dirty;
+}
+
+async function moveFiles(source: Source, target: StorageBackend, ledgers: Ledgers, opts: MoveOptions): Promise<FilesReport> {
   // A dry run writes no probe; it reports what a store keeping ids would be sent.
   const keeping = opts.dryRun ? 'id' : await keepsFileIds(target.fileStore);
   if (keeping === undefined) {
@@ -267,9 +310,9 @@ async function moveFiles(source: Source, target: StorageBackend, opts: MoveOptio
     };
   }
   const r = tally();
-  const ledger  = await readLedger(target, FILES_LEDGER);
-  const entries = { ...ledger?.entries };
+  const entries = ledgers.entries(FILES);
   const seen    = new Set<string>();
+  const now     = Date.now();
   let dirty = false;
 
   try {
@@ -278,7 +321,7 @@ async function moveFiles(source: Source, target: StorageBackend, opts: MoveOptio
       seen.add(file.id);
       try {
         const there  = await target.fileStore.get(file.id);
-        const synced = entries[file.id];
+        const synced = entries[file.id]?.hash;
         const s: Side = { hash: await fileHash(file, opts.signal) };
         const t: Side | undefined = there === null ? undefined : { hash: await fileHash(there, opts.signal) };
         // No time: a file carries only `createdAt`, which a put cannot set, so the ledger alone orders them.
@@ -286,14 +329,20 @@ async function moveFiles(source: Source, target: StorageBackend, opts: MoveOptio
         if (outcome.action === 'copy' && !opts.dryRun) await copyFile(target.fileStore, file, keeping, opts.signal);
         count(r, file.id, outcome);
         const next = syncedAfter(outcome, s, synced);
-        if (next !== synced && next !== undefined) { entries[file.id] = next; dirty = true; }
+        if (next !== synced && next !== undefined) { entries[file.id] = { hash: next, at: now }; dirty = true; }
       } catch (e) {
         fail(r, file.id, e);
       }
     }
-    for (const id of Object.keys(entries)) if (!seen.has(id)) r.goneFromSource++;
+    if (!aborted(opts.signal)) {
+      dirty = await settleGone(entries, seen, r, opts, async id => {
+        const there = await target.fileStore.get(id);
+        // A file has no version to delete against; its hash was read a moment before.
+        return there === null ? null : { hash: await fileHash(there, opts.signal), remove: () => target.fileStore.delete(id) };
+      }) || dirty;
+    }
   } finally {
-    if (dirty && !opts.dryRun) await writeLedger(target, FILES_LEDGER, entries);
+    if (dirty && !opts.dryRun) await ledgers.write(FILES, entries);
   }
   return r;
 }

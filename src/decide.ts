@@ -51,6 +51,27 @@ export function decide(source: Side, target: Side | undefined, synced: string | 
   }
 }
 
+export type DeletionOutcome =
+  | { action: 'delete';   why: 'source-deleted' | 'policy' }
+  | { action: 'keep';     why: 'policy' }
+  | { action: 'conflict'; why: 'changed-and-deleted' };
+
+/**
+ * An item synced once, gone from the source since, and still in the target. The mirror of a deletion in
+ * the target: under `latest` it goes only if the target has not changed it since, because a deletion
+ * carries no time to order against an edit.
+ */
+export function decideDeletion(target: string, synced: string, policy: ConflictPolicy): DeletionOutcome {
+  switch (policy) {
+    case 'source': return { action: 'delete', why: 'policy' };
+    case 'dest':   return { action: 'keep', why: 'policy' };
+    case 'latest':
+      return target === synced
+        ? { action: 'delete', why: 'source-deleted' }
+        : { action: 'conflict', why: 'changed-and-deleted' };
+  }
+}
+
 /**
  * The ledger entry an outcome leaves behind. Only a write, or finding the two already equal, says what
  * the item was synced AT. Keeping the target must leave the entry alone: recording the target's hash

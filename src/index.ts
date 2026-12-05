@@ -14,7 +14,7 @@ declare module '@matatbread/matbot-plugin-api' {
     storage_copy:
       | ToolContract<MoveResult, {
           action: 'copy'; target: string; dataDir?: string; conflicts?: ConflictPolicy;
-          namespaces?: string[]; files?: boolean; dryRun?: boolean; switch?: boolean;
+          namespaces?: string[]; files?: boolean; deletions?: boolean; dryRun?: boolean; switch?: boolean;
         }>
       | ToolContract<{ running: boolean; last?: MoveResult }, { action: 'status' }>;
   }
@@ -53,7 +53,7 @@ export interface MoveResult extends MoveReport {
 }
 
 type StorageCopyAction =
-  | { action: 'copy'; target: string; dataDir?: string; conflicts?: ConflictPolicy; namespaces?: string[]; files?: boolean; dryRun?: boolean; switch?: boolean }
+  | { action: 'copy'; target: string; dataDir?: string; conflicts?: ConflictPolicy; namespaces?: string[]; files?: boolean; deletions?: boolean; dryRun?: boolean; switch?: boolean }
   | { action: 'status' };
 
 let machine: MatbotMachine | undefined;
@@ -159,7 +159,7 @@ async function catchUpForPlugin(m: MatbotMachine, source: Source, target: Storag
   });
 }
 
-const description = `Copy the items the storage backend in use currently shows you — every document namespace and every file visible to whoever runs this — into another storage plugin's backend. Only ever reads the current backend.
+const description = `Copy the items the storage backend in use currently shows you — every document namespace and every file visible to whoever runs this — into another storage plugin's backend. Only ever reads the current backend's data.
 
 Two uses, chosen by switch:
 - Copy (the default: leave switch out). The data is copied and the machine stays on the storage it is using. This is what "move", "copy", "migrate", "export" or "back up my data to X" asks for.
@@ -169,10 +169,10 @@ When unsure, copy: a later call with switch: true copies only what changed and t
 target: the storage plugin, as it would be named under plugins: (a package name such as @matatbread/matbot-storage-sqlite, or a path to one). It need not be loaded, and usually is not. dataDir: where it keeps its data; defaults to this installation's.
 
 Idempotent: items are compared by content hash, and one already matching is never rewritten, so running it again copies only what changed since. An item present on both sides with different content is resolved by conflicts:
-- latest (default): the side that changed since the last copy wins; where both did, the newer updatedAt; otherwise it is left alone and reported as a conflict.
+- latest (default): the side that changed since the two last agreed wins — whichever direction that copy went; where both did, the newer updatedAt; otherwise it is left alone and reported as a conflict.
 - source: the current backend's copy overwrites the target's.
 - dest: the target's copy is kept.
-Nothing is ever deleted from the target. Files keep their ids, which session attachments depend on; a target whose file store cannot keep them gets documents only, and says so.
+deletions: also delete from the target what has been deleted here since the two last agreed (under latest, only if the target has not changed it since). Default false: such items are only counted. With conflicts: source, a copy is an exact mirror. Files keep their ids, which session attachments depend on; a target whose file store cannot keep them gets documents only, and says so.
 
 dryRun: report what would happen and write nothing.
 switch: storage_copy adds the target with the plugin tool itself, which asks the person, and switches only if that is accepted; declined, it is a copy and the machine stays where it is. Never call the plugin tool to add the target yourself, before or after. The swap happens once the current turn has finished, after a final catch-up pass, and only if nothing failed or was left in conflict. A host with no plugin tool has no configuration to keep a switch in, and there it lasts until restart. 'status' reports how it went.`;
@@ -190,6 +190,7 @@ const storageCopyTool: Tool<ToolResultOf<'storage_copy'>> = {
       conflicts:  { type: 'string', enum: [...POLICIES], description: 'How to resolve an item whose content differs on the two sides. Default latest.' },
       namespaces: { type: 'array', items: { type: 'string' }, description: 'Only these document namespaces. Required when the current backend cannot list its own.' },
       files:      { type: 'boolean', description: 'Copy files as well as documents. Default true; a switch requires it.' },
+      deletions:  { type: 'boolean', description: 'Also delete from the target what was deleted here since the two last agreed. Default false.' },
       dryRun:     { type: 'boolean', description: 'Report what would be copied, and write nothing.' },
       switch:     { type: 'boolean', description: 'Default false: copy only, and the machine stays on its current storage. true only when the person explicitly asked to change this machine\'s storage to the target, not merely to move or copy data there.' },
     },
@@ -230,12 +231,16 @@ const storageCopyTool: Tool<ToolResultOf<'storage_copy'>> = {
           // Keyed by the file that would run, so every spelling of one package is one question and one
           // standing answer, and a different package that merely shares a name is a different one.
           const named = located.spec === located.path ? `**${located.path}**` : `**"${located.spec}"** (${located.path})`;
+          // Deleting is its own gate, so a standing answer for copies does not stand for one that deletes.
+          const deleting = act.deletions === true && !dryRun;
           const decision = await ctx.gate({
-            gate:     act.switch === true ? 'switch' : 'copy',
+            gate:     act.switch === true ? 'switch' : deleting ? 'copy-deleting' : 'copy',
             subject:  located.path,
             label:    (dryRun ? `Compare the stored data with the storage plugin ${named}` :
                        `Copy all stored data into the storage plugin ${named}`) +
-                      ` (data in ${dataDir})? Its package is loaded to do it, with matbot's full access.` +
+                      ` (data in ${dataDir})?` +
+                      (deleting ? ' What has been deleted here since the two last agreed is deleted there too.' : '') +
+                      ` Its package is loaded to do it, with matbot's full access.` +
                       (act.switch !== true ? '' : m.tools.resolve('plugin') !== undefined ? ' Switching onto it is asked next, as adding the plugin.'
                         : ' This machine is then switched onto it until restart.'),
             fallback: false,
@@ -250,7 +255,7 @@ const storageCopyTool: Tool<ToolResultOf<'storage_copy'>> = {
             const pinned = pin(source);
             const principal: Principal = currentPrincipal();
             target = await openTarget(located, dataDir);
-            const opts = { conflicts, dryRun, files, namespaces: act.namespaces, signal: ctx.signal };
+            const opts = { conflicts, dryRun, files, deletions: act.deletions === true, namespaces: act.namespaces, signal: ctx.signal };
             const report = yield* drain(pinned, target, opts);
             const result: MoveResult = { ...report, target: act.target, dataDir, principal: principal.id };
             last = result;

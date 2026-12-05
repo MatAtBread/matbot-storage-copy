@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { complete, LEDGER_NS, move, pin, SameMediumError, type MoveOptions, type MoveReport } from '../src/move.ts';
+import { RETIRED_LEDGER_NS } from '../src/ledger.ts';
 import { bytes, MapBackend } from './fakes.ts';
 
 const opts = (o: Partial<MoveOptions> = {}): MoveOptions => ({ conflicts: 'latest', dryRun: false, files: true, ...o });
@@ -38,10 +39,12 @@ test('copies every namespace and file, past the first page, keeping file ids', a
   assert.equal(complete(r), undefined);
 });
 
-test('the current backend is only read', async () => {
+test('of the current backend, only its identity is written, once', async () => {
   const src = await seeded();
   await run(src, new MapBackend());
-  assert.equal(src.writes(), 0);
+  await run(src, new MapBackend());
+  assert.equal(src.writes(), 1);
+  assert.deepEqual([...src.store(LEDGER_NS).docs.keys()], ['self']);
 });
 
 // Writes to the target's data, leaving out the ledger and the two probes a run writes and removes again.
@@ -184,4 +187,131 @@ test('pin holds the backend that was current, whatever is swapped in later', asy
   const pinned = pin(proxy);
   current = b;
   assert.equal((await pinned.namespaces!()).length, 2);
+});
+
+const settingsData = (b: MapBackend): unknown => (b.store('settings').docs.get('plugin-x') as never as { data: unknown } | undefined)?.data;
+
+test('copying back finds which side changed from the copy that went the other way', async () => {
+  const a = await seeded(), b = new MapBackend();
+  await run(a, b);
+  // Settings carry no updatedAt: only a baseline can say which side changed.
+  await b.store('settings').set('plugin-x', { id: 'plugin-x', version: v(), data: 'edited in b' } as never);
+  const back = await run(b, a);
+  assert.equal(ns(back, 'settings').copied, 1);
+  assert.equal(settingsData(a), 'edited in b');
+  assert.equal(complete(back), undefined);
+
+  // And the other way round: an edit made where the data is going is the one kept.
+  await a.store('settings').set('plugin-x', { id: 'plugin-x', version: v(), data: 'edited in a' } as never);
+  const again = await run(b, a);
+  assert.equal(ns(again, 'settings').kept, 1);
+  assert.equal(settingsData(a), 'edited in a');
+});
+
+test('the later of the two ledgers is the baseline', async () => {
+  const a = await seeded(), b = new MapBackend();
+  await run(a, b);                                                     // b's ledger for a: x1
+  await b.store('settings').set('plugin-x', { id: 'plugin-x', version: v(), data: 'x2' } as never);
+  await run(b, a);                                                     // a's ledger for b: x2, later
+  assert.equal(settingsData(a), 'x2');
+  await b.store('settings').set('plugin-x', { id: 'plugin-x', version: v(), data: 'x3' } as never);
+  // b changed since x2, a did not; by b's own (older) ledger both would have changed.
+  const r = await run(a, b);
+  assert.equal(ns(r, 'settings').kept, 1);
+  assert.equal(settingsData(b), 'x3');
+});
+
+test('a ledger kept with some other backend is no baseline', async () => {
+  const a = await seeded(), b = new MapBackend(), c = new MapBackend();
+  await run(a, b);
+  await c.store('settings').set('plugin-x', { id: 'plugin-x', version: v(), data: 'c' } as never);
+  const r = await run(c, b);
+  assert.deepEqual(ns(r, 'settings').conflicts, { count: 1, ids: ['plugin-x'] });
+});
+
+test('a ledger from before peers is adopted, then replaced', async () => {
+  const a = await seeded(), b = new MapBackend();
+  await run(a, b);
+  // Rewrite b's ledger in the old shape: no peer, bare hashes.
+  const ledger = b.store(LEDGER_NS);
+  for (const [id, d] of [...ledger.docs]) {
+    if (id === 'self') continue;
+    const doc = d as never as { entries: Record<string, { hash: string }> };
+    const old = id.slice(0, id.lastIndexOf('@'));
+    ledger.docs.delete(id);
+    ledger.docs.set(old, { id: old, version: v(), entries: Object.fromEntries(Object.entries(doc.entries).map(([k, e]) => [k, e.hash])) } as never);
+  }
+  await a.store('settings').set('plugin-x', { id: 'plugin-x', version: v(), data: 'a2' } as never);
+  const r = await run(a, b);
+  assert.equal(ns(r, 'settings').copied, 1, 'the old baseline said b had not changed');
+  assert.ok(!ledger.docs.has('ns:settings'), 'the old document is gone once replaced');
+  assert.ok([...ledger.docs.keys()].some(k => k.startsWith('ns:settings@')));
+});
+
+test('a backend cloned outside storage-copy gets an identity of its own', async () => {
+  const a = await seeded(), b = new MapBackend();
+  await run(a, new MapBackend());
+  b.store(LEDGER_NS).docs.set('self', structuredClone(a.store(LEDGER_NS).docs.get('self')!));
+  await run(a, b);
+  const id = (x: MapBackend) => (x.store(LEDGER_NS).docs.get('self') as never as { backend: string }).backend;
+  assert.notEqual(id(a), id(b));
+});
+
+test('the ledger from before the rename is not copied either', async () => {
+  const a = await seeded(), b = new MapBackend();
+  await a.store(RETIRED_LEDGER_NS).set('ns:sessions', { id: 'ns:sessions', version: v(), entries: {} } as never);
+  const r = await run(a, b);
+  assert.ok(!r.namespaces.some(n => n.namespace === RETIRED_LEDGER_NS));
+});
+
+test('deletions: what was deleted at the source since the last copy is deleted from the target', async () => {
+  const src = await seeded(), dst = new MapBackend();
+  await run(src, dst);
+  await src.store('sessions').delete('s3');
+  const [doomed] = [...src.fileStore.files.keys()];
+  await src.fileStore.delete(doomed!);
+
+  const dry = await run(src, dst, { deletions: true, dryRun: true });
+  assert.equal(ns(dry, 'sessions').deleted, 1);
+  assert.ok(dst.store('sessions').docs.has('s3'), 'a dry run deletes nothing');
+
+  const r = await run(src, dst, { deletions: true });
+  assert.equal(ns(r, 'sessions').deleted, 1);
+  assert.ok(!dst.store('sessions').docs.has('s3'));
+  assert.ok(!('skipped' in r.files) && r.files.deleted === 1);
+  assert.ok(!dst.fileStore.files.has(doomed!));
+
+  const again = await run(src, dst, { deletions: true });
+  assert.equal(ns(again, 'sessions').goneFromSource, 0, 'the entry went with the item');
+});
+
+test('deletions: an item the target changed since is a conflict under latest, and stays', async () => {
+  const src = await seeded(), dst = new MapBackend();
+  await run(src, dst);
+  await src.store('settings').delete('plugin-x');
+  await dst.store('settings').set('plugin-x', { id: 'plugin-x', version: v(), data: 'changed there' } as never);
+  const r = await run(src, dst, { deletions: true });
+  assert.deepEqual(ns(r, 'settings').conflicts, { count: 1, ids: ['plugin-x'] });
+  assert.equal(settingsData(dst), 'changed there');
+  await run(src, dst, { deletions: true, conflicts: 'source' });
+  assert.equal(settingsData(dst), undefined, 'source policy deletes it anyway');
+});
+
+test('deletions: a namespace emptied at the source is still visited', async () => {
+  const src = await seeded(), dst = new MapBackend();
+  await run(src, dst);
+  await src.store('settings').delete('plugin-x');
+  assert.ok(!(await src.namespaces!()).includes('settings'));
+  const r = await run(src, dst, { deletions: true });
+  assert.equal(ns(r, 'settings').deleted, 1);
+  assert.equal(dst.store('settings').docs.size, 0);
+});
+
+test('deletions: a copy back deletes what was deleted where the data now comes from', async () => {
+  const a = await seeded(), b = new MapBackend();
+  await run(a, b);
+  await b.store('sessions').delete('s4');            // deleted while running on b
+  const r = await run(b, a, { deletions: true });    // the first copy back: a has no ledger for b
+  assert.equal(ns(r, 'sessions').deleted, 1);
+  assert.ok(!a.store('sessions').docs.has('s4'));
 });

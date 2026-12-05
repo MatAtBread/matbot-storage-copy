@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { decide, syncedAfter, type ConflictPolicy, type Side } from '../src/decide.ts';
+import { decide, decideDeletion, syncedAfter, type ConflictPolicy, type Side } from '../src/decide.ts';
 
 const S = (hash: string, time?: number): Side => ({ hash, time });
 
@@ -43,3 +43,12 @@ test('a copy records the source hash, so the next run finds the pair unchanged',
   assert.equal(synced, 'b');
   assert.deepEqual(decide(s, s, synced, 'latest'), { action: 'skip', why: 'unchanged' });
 });
+
+test('deleted at the source, target unchanged since: delete', () =>
+  assert.deepEqual(decideDeletion('a', 'a', 'latest'), { action: 'delete', why: 'source-deleted' }));
+test('deleted at the source, target changed since: conflict', () =>
+  assert.deepEqual(decideDeletion('b', 'a', 'latest'), { action: 'conflict', why: 'changed-and-deleted' }));
+test('deleted at the source, source policy deletes', () =>
+  assert.deepEqual(decideDeletion('b', 'a', 'source'), { action: 'delete', why: 'policy' }));
+test('deleted at the source, dest policy keeps', () =>
+  assert.deepEqual(decideDeletion('a', 'a', 'dest'), { action: 'keep', why: 'policy' }));
