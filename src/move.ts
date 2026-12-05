@@ -1,0 +1,324 @@
+import type { FileHandle, FileStore, StorageBackend, Store } from '@matatbread/matbot-plugin-api';
+import { decide, syncedAfter, timeOf, type ConflictPolicy, type Outcome, type Side } from './decide.ts';
+import { documentHash, fileHash } from './hash.ts';
+
+/**
+ * The target's own bookkeeping: one document per source namespace (`ns:<name>`) and one for files
+ * (`files`), each mapping an item id to the hash it was last synced at. Kept IN the target, so it travels
+ * with the data it describes and is independent of which backend the data came from. Never copied: a
+ * backend that was once a target and is now the source does not hand its ledger on.
+ */
+export const LEDGER_NS = 'matbot-data-move';
+const FILES_LEDGER = 'files';
+const nsLedger = (ns: string): string => `ns:${ns}`;
+
+interface LedgerDoc { id: string; version: string; entries: Record<string, string> }
+
+type Doc = { id: string; version: string };
+
+/**
+ * The backend in force at the moment this is called, held. `services.StorageBackend` is a forwarding
+ * proxy that binds each method to whichever backend is current when the method is READ, so reading all
+ * three in one synchronous expression pins one backend for the whole move — a swap landing meanwhile
+ * (another plugin's register, reached at an edge this move does not hold) cannot leave half a namespace
+ * read from one backend and half from the next.
+ */
+export interface Source {
+  createStore<T extends Doc>(namespace: string): Store<T>;
+  readonly fileStore: FileStore;
+  namespaces?: (() => Promise<string[]>) | undefined;
+}
+
+export function pin(backend: StorageBackend): Source {
+  // `.bind(backend)` binds a raw backend's methods to it, and changes nothing for one read through the
+  // proxy: that is already bound to the backend current at the read, and a bound function keeps its
+  // `this` however often it is bound again.
+  return {
+    createStore: backend.createStore.bind(backend),
+    fileStore:   backend.fileStore,
+    namespaces:  backend.namespaces?.bind(backend),
+  };
+}
+
+export interface MoveOptions {
+  conflicts:   ConflictPolicy;
+  /** Decide and report everything; write nothing, probes included. */
+  dryRun:      boolean;
+  /** Only these namespaces, or — for a source that cannot list its own — the namespaces to move. */
+  namespaces?: readonly string[] | undefined;
+  files:       boolean;
+  signal?:     AbortSignal | undefined;
+}
+
+/** A count, with the first few ids, so a report of thousands stays readable. */
+export interface Sample { count: number; ids: string[]; more?: true }
+const SAMPLE = 20;
+
+export interface Tally {
+  copied:    number;
+  unchanged: number;
+  /** The target's copy was kept, by the policy or because it was the newer. */
+  kept:      number;
+  conflicts: Sample;
+  failed:    Sample & { errors: string[] };
+  /** Synced once and since gone from the source. Never deleted from the target: a move copies, and an
+   *  item deleted at the source is reported, not propagated. */
+  goneFromSource: number;
+}
+
+export interface NamespaceReport extends Tally { namespace: string }
+export type FilesReport = Tally | { skipped: string };
+
+export interface MoveReport {
+  conflicts:  ConflictPolicy;
+  dryRun:     boolean;
+  namespaces: NamespaceReport[];
+  files:      FilesReport;
+  aborted?:   true;
+}
+
+export type MoveEvent =
+  | { type: 'progress'; pct: number; message: string }
+  | { type: 'done';     report: MoveReport };
+
+export class SameMediumError extends Error {}
+
+function tally(): Tally {
+  return {
+    copied: 0, unchanged: 0, kept: 0,
+    conflicts: { count: 0, ids: [] },
+    failed: { count: 0, ids: [], errors: [] },
+    goneFromSource: 0,
+  };
+}
+
+function note(s: Sample, id: string): void {
+  s.count++;
+  if (s.ids.length < SAMPLE) s.ids.push(id);
+  else s.more = true;
+}
+
+function count(t: Tally, id: string, o: Outcome): void {
+  switch (o.action) {
+    case 'skip':     t.unchanged++; break;
+    case 'copy':     t.copied++; break;
+    case 'keep':     t.kept++; break;
+    case 'conflict': note(t.conflicts, id); break;
+  }
+}
+
+function fail(t: Tally, id: string, e: unknown): void {
+  note(t.failed, id);
+  if (t.failed.errors.length < SAMPLE) t.failed.errors.push(`${id}: ${e instanceof Error ? e.message : String(e)}`);
+}
+
+/**
+ * Write a probe into the target and look for it in the source. Two backends over one medium (the
+ * target's package is the one in use, opened again on the same directory) would otherwise "move" every
+ * document onto itself, report all of it unchanged, and — asked to switch — swap the machine onto a
+ * second connection to the same data.
+ */
+export async function assertDistinct(source: Source, target: StorageBackend): Promise<void> {
+  const id = `probe-${crypto.randomUUID()}`;
+  const there = target.createStore<Doc>(LEDGER_NS);
+  await there.set(id, { id, version: crypto.randomUUID() });
+  try {
+    if (await source.createStore<Doc>(LEDGER_NS).get(id) !== null) {
+      throw new SameMediumError('The target is the storage the machine is already using: a document written to it appears in the current backend.');
+    }
+  } finally {
+    await there.delete(id);
+  }
+}
+
+/**
+ * How a target's file store can be made to keep an id: by `put`'s `id` option, which every matbot store
+ * honours, or, in a store that predates it, as the name, which the filesystem and SQLite stores used as
+ * the id (OPFS and Drive minted their own). Undefined if neither. Asked of the backend rather than looked
+ * up by package, so a backend that changes its answer — or one this plugin has never heard of — is
+ * judged by what it does. It matters because a
+ * session's attachment is a `file-ref` naming the file by id, so a file that arrives under a new id
+ * leaves every message that attached it pointing at nothing.
+ */
+export async function keepsFileIds(files: FileStore): Promise<IdKeeping | undefined> {
+  const probe = `.matbot-data-move-probe-${crypto.randomUUID()}`;
+  if (await probes(files, `${probe}-name`, `${probe}-id`)) return 'id';
+  // A store from before `put` took an id ignores it, and keeps the name as the id if it keeps anything.
+  if (await probes(files, probe, undefined)) return 'name';
+  return undefined;
+}
+
+/** How the target is told a file's id: as `put`'s `id` option, or, by a store that predates it, as the name. */
+export type IdKeeping = 'id' | 'name';
+
+async function probes(files: FileStore, name: string, id: string | undefined): Promise<boolean> {
+  // `id` is newer than the plugin-api this is typed against; a store that predates it ignores it.
+  const opts = (id !== undefined ? { id } : {}) as Parameters<FileStore['put']>[3];
+  const handle = await files.put(name, 'application/octet-stream', (async function* () { yield new Uint8Array([0]); })(), opts);
+  try { return handle.id === (id ?? name); }
+  finally { await files.delete(handle.id); }
+}
+
+async function readLedger(target: StorageBackend, id: string): Promise<LedgerDoc | null> {
+  return target.createStore<LedgerDoc>(LEDGER_NS).get(id);
+}
+
+async function writeLedger(target: StorageBackend, id: string, entries: Record<string, string>): Promise<void> {
+  await target.createStore<LedgerDoc>(LEDGER_NS).set(id, { id, version: crypto.randomUUID(), entries });
+}
+
+async function* allDocs<T extends Doc>(store: Store<T>): AsyncIterable<T> {
+  let cursor: string | undefined;
+  do {
+    // `immutable`: nothing here edits a document, and the filesystem store answers it from its parse cache.
+    const page = await store.query({ immutable: true, ...(cursor !== undefined ? { cursor } : {}) });
+    yield* page.items;
+    cursor = page.cursor;
+  } while (cursor !== undefined);
+}
+
+function aborted(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true;
+}
+
+/**
+ * Copy every namespace and every file of `source` into `target`, as far as `opts.conflicts` allows.
+ * Reads the source only. Idempotent: an item whose content already matches is never rewritten, so a
+ * second run copies exactly what changed since the first.
+ */
+export async function* move(source: Source, target: StorageBackend, opts: MoveOptions): AsyncGenerator<MoveEvent> {
+  const report: MoveReport = { conflicts: opts.conflicts, dryRun: opts.dryRun, namespaces: [], files: { skipped: 'not requested' } };
+  if (!opts.dryRun) await assertDistinct(source, target);
+
+  let names = opts.namespaces !== undefined ? [...opts.namespaces] : await source.namespaces?.();
+  if (names === undefined) {
+    throw new Error('The current storage backend cannot list its namespaces, so pass `namespaces` naming the ones to move.');
+  }
+  names = names.filter(n => n !== LEDGER_NS);
+  const steps = names.length + (opts.files ? 1 : 0);
+
+  for (const [i, ns] of names.entries()) {
+    if (aborted(opts.signal)) { report.aborted = true; break; }
+    const r: NamespaceReport = { namespace: ns, ...tally() };
+    report.namespaces.push(r);
+    await moveNamespace(source, target, ns, r, opts);
+    yield { type: 'progress', pct: Math.round(100 * (i + 1) / Math.max(steps, 1)), message: summary(ns, r) };
+  }
+
+  if (opts.files && report.aborted !== true) {
+    report.files = await moveFiles(source, target, opts);
+    if (aborted(opts.signal)) report.aborted = true;
+    yield { type: 'progress', pct: 100, message: 'skipped' in report.files ? `files: ${report.files.skipped}` : summary('files', report.files) };
+  }
+  yield { type: 'done', report };
+}
+
+function summary(what: string, t: Tally): string {
+  return `${what}: ${t.copied} copied, ${t.unchanged} unchanged, ${t.kept} kept, ${t.conflicts.count} conflicts, ${t.failed.count} failed`;
+}
+
+async function moveNamespace(source: Source, target: StorageBackend, ns: string, r: Tally, opts: MoveOptions): Promise<void> {
+  const from = source.createStore<Doc>(ns);
+  const to   = target.createStore<Doc>(ns);
+  const ledger  = await readLedger(target, nsLedger(ns));
+  const entries = { ...ledger?.entries };
+  const seen    = new Set<string>();
+  let dirty = false;
+
+  try {
+    for await (const doc of allDocs(from)) {
+      if (aborted(opts.signal)) return;
+      seen.add(doc.id);
+      try {
+        const there  = await to.get(doc.id);
+        const synced = entries[doc.id];
+        const s: Side = { hash: documentHash(doc), time: timeOf(doc) };
+        const t: Side | undefined = there === null ? undefined : { hash: documentHash(there), time: timeOf(there) };
+        const outcome = decide(s, t, synced, opts.conflicts);
+        if (outcome.action === 'copy' && !opts.dryRun) {
+          // Verbatim, source version included. Against the version just read, so an edit landing in the
+          // target between that read and this write is reported rather than overwritten.
+          if (there === null) await to.set(doc.id, doc);
+          else if (!(await to.cas(doc.id, there.version, doc)).ok) throw new Error('the target copy changed during the move');
+        }
+        count(r, doc.id, outcome);
+        const next = syncedAfter(outcome, s, synced);
+        if (next !== synced && next !== undefined) { entries[doc.id] = next; dirty = true; }
+      } catch (e) {
+        fail(r, doc.id, e);
+      }
+    }
+    for (const id of Object.keys(entries)) if (!seen.has(id)) r.goneFromSource++;
+  } finally {
+    // Also on an abort or a throw part-way: what was written is synced, and saying so spares the next run
+    // treating each of those as a never-synced pair.
+    if (dirty && !opts.dryRun) await writeLedger(target, nsLedger(ns), entries);
+  }
+}
+
+async function moveFiles(source: Source, target: StorageBackend, opts: MoveOptions): Promise<FilesReport> {
+  // A dry run writes no probe; it reports what a store keeping ids would be sent.
+  const keeping = opts.dryRun ? 'id' : await keepsFileIds(target.fileStore);
+  if (keeping === undefined) {
+    return {
+      skipped: 'The target\'s file store gives a file an id of its own rather than the one it is handed, so a moved ' +
+               'file would lose its id and every session message attaching it would point at nothing. Documents ' +
+               'were moved; files were not.',
+    };
+  }
+  const r = tally();
+  const ledger  = await readLedger(target, FILES_LEDGER);
+  const entries = { ...ledger?.entries };
+  const seen    = new Set<string>();
+  let dirty = false;
+
+  try {
+    for await (const file of source.fileStore.list()) {
+      if (aborted(opts.signal)) return r;
+      seen.add(file.id);
+      try {
+        const there  = await target.fileStore.get(file.id);
+        const synced = entries[file.id];
+        const s: Side = { hash: await fileHash(file, opts.signal) };
+        const t: Side | undefined = there === null ? undefined : { hash: await fileHash(there, opts.signal) };
+        // No time: a file carries only `createdAt`, which a put cannot set, so the ledger alone orders them.
+        const outcome = decide(s, t, synced, opts.conflicts);
+        if (outcome.action === 'copy' && !opts.dryRun) await copyFile(target.fileStore, file, keeping, opts.signal);
+        count(r, file.id, outcome);
+        const next = syncedAfter(outcome, s, synced);
+        if (next !== synced && next !== undefined) { entries[file.id] = next; dirty = true; }
+      } catch (e) {
+        fail(r, file.id, e);
+      }
+    }
+    for (const id of Object.keys(entries)) if (!seen.has(id)) r.goneFromSource++;
+  } finally {
+    if (dirty && !opts.dryRun) await writeLedger(target, FILES_LEDGER, entries);
+  }
+  return r;
+}
+
+async function copyFile(to: FileStore, file: FileHandle, keeping: IdKeeping, signal: AbortSignal | undefined): Promise<void> {
+  const meta = {
+    ...(file.sessionId !== undefined ? { sessionId: file.sessionId } : {}),
+    ...(file.messageId !== undefined ? { messageId: file.messageId } : {}),
+    ...(file.namespace !== undefined ? { namespace: file.namespace } : {}),
+    ...(file.allowed   !== undefined ? { allowed:   file.allowed   } : {}),
+    ...(keeping === 'id' ? { id: file.id } : {}),
+  };
+  const written = await to.put(keeping === 'id' ? file.name : file.id, file.mimeType, file.stream(signal), meta);
+  if (written.id !== file.id) throw new Error(`the target stored it as "${written.id}"`);
+}
+
+/** Whether a report leaves the target holding everything the source does — the condition for a switch. */
+export function complete(report: MoveReport): string | undefined {
+  if (report.aborted === true) return 'the move was stopped before it finished';
+  const parts: Tally[] = [...report.namespaces, ...('skipped' in report.files ? [] : [report.files])];
+  const conflicts = parts.reduce((n, t) => n + t.conflicts.count, 0);
+  const failed    = parts.reduce((n, t) => n + t.failed.count, 0);
+  if (failed > 0)    return `${failed} item(s) could not be copied`;
+  if (conflicts > 0) return `${conflicts} conflict(s) were left unresolved`;
+  // Including `files: false`: the machine would come up on a backend missing every attachment.
+  if ('skipped' in report.files) return 'files were not moved';
+  return undefined;
+}

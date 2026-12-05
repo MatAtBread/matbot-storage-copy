@@ -1,0 +1,47 @@
+{
+  "name": "@matatbread/matbot-data-move",
+  "matbotRuntime": [
+    "node"
+  ],
+  "version": "0.5.0",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "files": [
+    "src"
+  ],
+  "description": "Copy everything the live StorageBackend holds — every document namespace and every file — into another storage plugin's backend, idempotently, comparing content hashes and resolving conflicts by policy; optionally switch the machine onto it.",
+  "keywords": [
+    "matbot",
+    "matbot-plugin",
+    "matbot-storage",
+    "migration",
+    "llm",
+    "ai",
+    "agent"
+  ],
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.ts"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/MatAtBread/matbot-data-move.git"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "peerDependencies": {
+    "@matatbread/matbot-plugin-api": "^0.5.0"
+  },
+  "devDependencies": {
+    "@matatbread/matbot-plugin-api": "^0.5.2",
+    "@types/node": "^24.0.0",
+    "typescript": "6.0.3"
+  }
+}
