@@ -1,16 +1,31 @@
 # @matatbread/matbot-storage-copy
 
-Copy the items a running matbot's storage backend currently shows into another storage backend:
-every document namespace (sessions, settings, skills, triggers, whatever plugins keep) and every
-file. The copy can be repeated as often as you like. Optionally, the machine can switch onto the new
-backend once the copy is complete.
+Copy stored data between a running matbot's storage backend and another storage plugin's backend, in
+either direction: every document namespace (sessions, settings, skills, triggers, whatever plugins keep)
+and every file. A copy can be repeated as often as you like, and moves only what changed. It backs up,
+moves a machine onto a new backend, and restores from a backup.
 
 "Currently shows" means what the backend shows whoever runs the move, read through the ordinary
 store interfaces. Usually that is everything it holds. A backend that shows different callers
 different data copies the caller's view, and the report names the caller.
 
-Of the backend in use it only ever **reads** the data; the one thing it writes there is its own identity
-(below). It deletes nothing from the target unless asked to (`deletions`).
+A `copy` only ever **reads** the backend in use; the one thing it writes there is its own identity
+(below). A `restore` writes into it, under its own gate. Neither deletes anything unless asked to
+(`deletions`).
+
+## Use cases
+
+| To | Call | Notes |
+|---|---|---|
+| Back up, and keep running where you are | `copy` with `target` | Repeat to bring the backup up to date. Items deleted here since stay in the backup, counted as `goneFromSource` |
+| Keep an exact mirror | `copy`, `conflicts: 'source'`, `deletions: true` | The backup ends up holding exactly what this backend shows |
+| Move onto a new backend | `copy` with `target` and `switch: true` | Asks to add the plugin; switches once the turn ends, after a catch-up pass ([Switching](#switching)) |
+| Restore everything from a backup | `restore` with `from` | Backup's copy wins where they differ; nothing is deleted ([Restoring](#restoring)) |
+| Return to the backup's exact state | `restore`, `deletions: true` | Also deletes what the backup does not hold. `settings` and sessions with a turn running are left as they are |
+| Bring back one deleted session or file | `restore`, `ids: [...]` | `source` (the default) is what brings back an item deleted here: `latest` and `dest` both treat that deletion as this side's choice |
+| Merge two backends | `copy` then `restore`, both `conflicts: 'latest'` | Each side gets what changed on the other since they last agreed; changed on both is reported as a conflict. Add `deletions: true` to carry deletions both ways |
+| Fill in what is missing, overwriting nothing | either, `conflicts: 'dest'` | Adds items the receiving side never had; keeps everything it has, and everything it deleted |
+| See what any of these would do | add `dryRun: true` | Writes nothing (but opens the other backend) |
 
 ## Install
 
@@ -224,6 +239,72 @@ refused: neither its session writes nor that reload would reach the machine it r
   admitted after the bound could write to the old backend after the pass has read it. A move copies only
   out of the backend in use, so to pick such a write up, restart on the old backend and move again.
 - One copy or restore at a time per process.
+
+## Why it is this way
+
+The decisions behind the behaviour, so that the surprising parts have a reason on record. Dated where
+they were decided.
+
+**Copy is the default; a switch is asked as `plugin add`** (2026-12-05). Models read "move my data to X"
+as "switch to X", and a switch nobody was asked about can only be undone by a restart. So `switch` is
+off unless the person explicitly asks to change the storage the machine runs on, and where a `plugin`
+tool exists the only way to switch is through its `add`, whose permission prompt is the question.
+
+**Only what the backend in use shows the caller** (2026-12-05). Profiles (per-principal partitions) are
+optional and designed to be transparent to consumers, so this plugin does not know about them. It never
+reaches past the store interfaces into a medium (a directory, a SQLite file, OPFS, a remote database).
+Whether one principal may read another's data is the deployment's question, answered by an auth proxy or
+the medium itself, and a plugin has no defined way to ask it, so copying another principal's data has no
+safe definition. Each principal backs up and restores their own. A whole-installation backup is a
+storage-level job.
+
+**A ledger in each backend, per peer** (2026-12-05). A content hash says whether two copies are equal,
+not which side changed. The ledger records what both held when they last agreed, so `latest` can tell
+without an `updatedAt` (settings and files have none). Both directions' ledgers are read and the later
+wins, so the first copy back to where data came from has a baseline; before, it found a conflict in every
+item without a time.
+
+**`deletions` is off by default, and gated separately** (2026-12-05). A copy that deletes can lose data a
+plain copy cannot, so it is asked for explicitly, and a standing answer for copies does not cover it
+(`copy-deleting`, `restore-deleting`).
+
+**Restore defaults to `conflicts: 'source'` and `deletions: false`** (2026-12-05). Asking to
+restore means the backup's content should come back, so the backup wins where items differ. Deleting is
+the one thing a restore cannot undo, so it stays opt-in. A restore has no `switch`: the machine is
+already on the backend being written.
+
+**A restore writes through the machine's stores, not the backend's** (2026-12-05). That way a write is
+checked against a storage swap like any other, a session write is announced on the bus, and the machine's
+rules about which namespaces a plugin may open still apply (see settings, below).
+
+**A session with a turn running is skipped and reported `busy`** (2026-12-05). A turn works on a copy of
+its session and writes it back whole when it ends. A restore written under it would be undone by that
+write-back, and one queued behind it (as `SessionRunner.write` does) would land after the turn and,
+under `source`, erase that turn. The conversation running the restore is always in a turn, so it is
+always busy: restore it from another conversation. The write the runner deferred is cancelled before it
+can start.
+
+**`settings` is never restored** (2026-12-05). It holds every plugin's settings, including the
+permission gate's standing answers, which is why the machine refuses a plugin that namespace. A backup's
+`settings` restored would grant whatever the backup had allowed (an "always allow `plugin.add`", say) with
+nobody asked. A copy does carry `settings` into a backup, which grants nothing. To bring settings back,
+restart on the backup's storage.
+
+**`profile-registry` only when named** (2026-12-05). It records which partitions exist and whose they
+are, which is not something to overwrite as a side effect of restoring data, and the profiles backend
+reads it only when it opens, so a restored registry takes effect only at restart.
+
+**Plugins are told to re-read through `mounted.invalidate`, not a re-register** (2026-12-05). Plugins
+that cache the storage at start (stored functions, skills) rebuild on a `StorageBackend` remount. A
+restore swaps nothing, so none happens. Registering the same backend again is a no-op in core (a swap to
+the current backend returns early), and registering a wrapper would close the live backend and make this
+plugin own the registration, reverting the machine to its boot backend when it is unloaded. So matbot
+0.5.4 added `services.mounted.invalidate(key)`, a remount without a swap. On an older host the result says
+which plugins need a restart.
+
+**A restore is refused in a background job** (2026-12-05). A job's process has its own session runner
+and none of its parent's turns, and what it announces stays in its own process, so the machine it
+reports to would neither see the writes safely nor reload.
 
 ## Development
 

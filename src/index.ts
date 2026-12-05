@@ -237,25 +237,27 @@ function reloadAfter(m: MatbotMachine, report: MoveReport): string {
   return 'reloaded' + (registry !== '' ? `.${registry}` : '');
 }
 
-const description = `Copy the items the storage backend in use currently shows you — every document namespace and every file visible to whoever runs this — into another storage plugin's backend. Only ever reads the current backend's data.
+const description = `Copy stored data between the storage this machine uses and another storage plugin's backend, in either direction: every document namespace and every file the storage in use shows whoever runs this.
 
-Two uses, chosen by switch:
-- Copy (the default: leave switch out). The data is copied and the machine stays on the storage it is using. This is what "move", "copy", "migrate", "export" or "back up my data to X" asks for.
-- Switch (switch: true). Copy, then change the storage this machine runs on to the target. Only when the person explicitly asks for that ("switch storage to X", "run on X from now on", "make X the storage backend"). Moving data to X does not say it.
-When unsure, copy: a later call with switch: true copies only what changed and then switches, whereas a switch cannot be taken back without the person.
+Choose by what the person wants:
+- Back up, staying where we are: action copy, target. What "copy", "export", "back up", "move" or "migrate my data to X" asks for. Run again to update the backup; only what changed is copied. For an exact mirror add conflicts: source and deletions: true.
+- Move onto a new backend: action copy, target, switch: true. Copies, then the machine runs on the target from then on. Only when the person explicitly asks to change the storage this machine runs on ("switch storage to X", "run on X from now on"); moving data to X does not say it. When unsure, copy without switch: a later switch copies only what changed, whereas a switch cannot be taken back without the person.
+- Restore from a backup: action restore, from. Writes the backup back into the storage in use; where an item differs the backup's copy wins, and nothing is deleted unless deletions: true. ids restores just those items, e.g. one deleted session or file.
+- Merge two backends: copy, then restore, both with conflicts: latest. Each side gets what changed on the other since they last agreed; what changed on both is reported as a conflict. deletions: true carries deletions both ways.
+- Fill in what is missing without overwriting anything: conflicts: dest.
+- Preview any of these: dryRun: true.
 
-target: the storage plugin, as it would be named under plugins: (a package name such as @matatbread/matbot-storage-sqlite, or a path to one). It need not be loaded, and usually is not. dataDir: where it keeps its data; defaults to this installation's.
+target (copy) / from (restore): the other storage plugin, as named under plugins: (a package name such as @matatbread/matbot-storage-sqlite, or a path). It need not be loaded, and usually is not. dataDir: where it keeps its data; defaults to this installation's. namespaces: only these namespaces.
 
-Idempotent: items are compared by content hash, and one already matching is never rewritten, so running it again copies only what changed since. An item present on both sides with different content is resolved by conflicts:
-- latest (default): the side that changed since the two last agreed wins — whichever direction that copy went; where both did, the newer updatedAt; otherwise it is left alone and reported as a conflict.
-- source: the current backend's copy overwrites the target's.
-- dest: the target's copy is kept.
-deletions: also delete from the target what has been deleted here since the two last agreed (under latest, only if the target has not changed it since). Default false: such items are only counted. With conflicts: source, a copy is an exact mirror. Files keep their ids, which session attachments depend on; a target whose file store cannot keep them gets documents only, and says so.
+Items are compared by content hash; one already matching is never rewritten. Where the two sides differ, conflicts decides ("from" is the side read, "into" the side written):
+- latest (copy's default): the side that changed since the two last agreed wins, whichever direction that copy went; where both did, the newer updatedAt; otherwise left alone and reported as a conflict.
+- source (restore's default): the side read from wins.
+- dest: the side written into keeps its copy, and anything it deleted stays deleted; only items it never had are added.
+deletions (default false): also delete from the side written into what the other has deleted since the two last agreed (under latest, only if it has not changed since). Without it such items are only counted (goneFromSource). Only source brings back an item deleted on the side written into.
 
-restore (from: a storage plugin, as target is named): the reverse — copy a backup held by that plugin back into the storage in use. Defaults differ: conflicts: source (the backup's copy wins) and deletions: false. ids restores only those items (documents and files); namespaces only those namespaces. Settings are never restored; profile-registry only when named. A session with a turn running — this conversation always — is not written, and is reported busy. Plugins that read the storage at start are told to read it again once the turn ends.
+Restore never writes settings (they hold permission answers), and profile-registry only when named. A session with a turn running, this conversation always, is skipped and reported busy: restore it from another conversation. Plugins that read the storage at start reload it once the turn ends.
 
-dryRun: report what would happen and write nothing.
-switch: storage_copy adds the target with the plugin tool itself, which asks the person, and switches only if that is accepted; declined, it is a copy and the machine stays where it is. Never call the plugin tool to add the target yourself, before or after. The swap happens once the current turn has finished, after a final catch-up pass, and only if nothing failed or was left in conflict. A host with no plugin tool has no configuration to keep a switch in, and there it lasts until restart. 'status' reports how it went.`;
+switch: storage_copy adds the target with the plugin tool itself, which asks the person, and switches only if that is accepted; declined, it is a copy and the machine stays where it is. Never call the plugin tool to add the target yourself, before or after. The swap happens once the current turn has finished, after a final catch-up pass, and only if nothing failed or was left in conflict. A host with no plugin tool has no configuration to keep a switch in, and there it lasts until restart. status reports how it went.`;
 
 const storageCopyTool: Tool<ToolResultOf<'storage_copy'>> = {
   name: 'storage_copy',
@@ -267,12 +269,12 @@ const storageCopyTool: Tool<ToolResultOf<'storage_copy'>> = {
       action:     { type: 'string', enum: ['copy', 'restore', 'status'] },
       target:     { type: 'string', description: 'copy: the storage plugin to copy into: a package name or a path.' },
       from:       { type: 'string', description: 'restore: the storage plugin holding the backup: a package name or a path.' },
-      ids:        { type: 'array', items: { type: 'string' }, description: 'restore: only these item ids, documents and files.' },
+      ids:        { type: 'array', items: { type: 'string' }, description: 'restore: only these item ids, documents and files (e.g. one session to bring back).' },
       dataDir:    { type: 'string', description: 'The directory the target keeps its data in. Defaults to this installation\'s data directory.' },
       conflicts:  { type: 'string', enum: [...POLICIES], description: 'How to resolve an item whose content differs on the two sides. Default latest for copy, source for restore.' },
       namespaces: { type: 'array', items: { type: 'string' }, description: 'Only these document namespaces. Required when the current backend cannot list its own.' },
       files:      { type: 'boolean', description: 'Copy files as well as documents. Default true; a switch requires it.' },
-      deletions:  { type: 'boolean', description: 'Also delete from the receiving side what was deleted on the other since the two last agreed. Default false.' },
+      deletions:  { type: 'boolean', description: 'Also delete from the side written into what was deleted on the other since the two last agreed. Default false.' },
       dryRun:     { type: 'boolean', description: 'Report what would be copied, and write nothing.' },
       switch:     { type: 'boolean', description: 'Default false: copy only, and the machine stays on its current storage. true only when the person explicitly asked to change this machine\'s storage to the target, not merely to move or copy data there.' },
     },
