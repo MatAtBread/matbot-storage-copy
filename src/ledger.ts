@@ -75,7 +75,7 @@ export class Ledgers {
     this.store = store; this.mine = mine; this.theirs = theirs; this.legacy = legacy; this.peer = peer;
   }
 
-  static async load(source: Pick<StorageBackend, 'createStore'>, target: StorageBackend,
+  static async load(source: Pick<StorageBackend, 'createStore'>, target: Pick<StorageBackend, 'createStore'>,
                     ids: { source?: string | undefined; target?: string | undefined }): Promise<Ledgers> {
     const store  = target.createStore<LedgerDoc>(LEDGER_NS);
     const mine   = new Map<string, LedgerDoc>();

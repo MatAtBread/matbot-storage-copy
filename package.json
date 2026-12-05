@@ -27,7 +27,7 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node --test test/*.test.ts"
+    "test": "node --no-warnings=ExperimentalWarning --import ./test/register.mjs --test test/*.test.ts"
   },
   "repository": {
     "type": "git",

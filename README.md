@@ -30,7 +30,8 @@ Node only.
 | Action | Purpose |
 |---|---|
 | `copy` | Copy the current backend into `target` |
-| `status` | Whether a move is running, and the last move's report, including how a switch went |
+| `restore` | Copy a backup held by `from` back into the current backend (below) |
+| `status` | Whether a copy or restore is running, and the last one's report, including how a switch went |
 
 `copy` parameters:
 
@@ -52,7 +53,7 @@ matbot source checkout that includes a plugin under `plugins/` named by its pack
 
 It is opened the same way the host opens a storage plugin at boot: its exported
 `plugin.storageBackend.open(dataDir)`. The plugin itself is not loaded, so none of its `setup()`
-runs. Opening it runs that package's code with matbot's full access, so every `copy` passes through
+runs. Opening it runs that package's code with matbot's full access, so every `copy` and `restore` passes through
 the permission gate (`storage_copy.copy`; `storage_copy.copy-deleting` with `deletions`; `storage_copy.switch` when switching), keyed by the target.
 
 ## Idempotent, and by content
@@ -168,12 +169,53 @@ A move run from the HTTP tool endpoint (`POST /tools/storage_copy`) has nobody t
 to the permission policy's standing answers, and is otherwise declined. That endpoint does not hold
 the machine, so a turn running elsewhere can reach the edge while the move is still copying.
 
+## Restoring
+
+`restore` is the reverse of `copy`: the storage plugin named by `from` holds a backup, and its items are
+written back into the backend in use. It takes `copy`'s parameters, less `target` and `switch`, plus:
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `from` | — | The storage plugin holding the backup, named as `target` is |
+| `ids` | all | Only these item ids, documents and files alike. Deletions are limited to them too |
+| `conflicts` | **`source`** | The backup's copy replaces one that differs. `latest` and `dest` work as for a copy |
+| `deletions` | `false` | Also delete what the backup no longer holds, since the two last agreed |
+
+The ledgers are shared with `copy`, so a restore from a backup taken by a copy knows what each side held
+when they last agreed: under `latest` it overwrites only what changed in the backup since, and keeps what
+changed here.
+
+It is asked under its own gates, `storage_copy.restore` and `storage_copy.restore-deleting`, keyed by the
+plugin, so a standing answer for backups does not stand for overwriting the data in use.
+
+What is written, and how:
+
+- **Through the machine's stores, not the backend's.** A write is checked against a swap like any other,
+  and a session's write is announced on the bus.
+- **Sessions through their runner** (`SessionRunner.write`), between that session's turns. A session with
+  a turn in progress is not written and is reported under `busy`, since a turn writes its session back
+  whole when it ends: written under the turn, the restore would be undone; queued behind it, it would undo
+  the turn. The conversation running the restore is always busy. Restore it from another one.
+- **Never `settings`.** Every plugin's settings live there, the permission gate's standing answers among
+  them, and the machine refuses that namespace to plugins. A backup's answers restored would be granted
+  without anyone being asked. The report lists it under `skipped`.
+- **`profile-registry` only when named** in `namespaces`. It says which partitions exist and whose they
+  are, and the profiles backend reads it when it opens, so a restored one takes effect at restart.
+
+Plugins that read the storage once, at start (stored functions, skills), are then told to read it again:
+storage-copy calls `services.mounted.invalidate('StorageBackend')` (matbot 0.5.4), which reaches them as a
+remount at the next quiescent edge, after the restoring turn. `reload` in the result says `reloaded`, or,
+on an older host, that they show what they read until a restart. A restore run in a background job is
+refused: neither its session writes nor that reload would reach the machine it reports to.
+
 ## Limits
 
-- **One direction.** It copies from the backend in use to another. To go back, switch and move the
-  other way.
 - **What is visible, not what is stored.** A move reads through the store interfaces like any other
-  caller, so it copies what the backend shows the principal running it, and nothing else.
+  caller, so it copies what the backend shows the principal running it, and nothing else. This is a
+  boundary, not a gap: whether one principal may read another's data is the deployment's question (an
+  auth proxy, a medium with row-level policies), which a plugin cannot answer. Each principal backs up and
+  restores their own. A whole-installation backup is a storage-level job (copying `.data`, SQLite's
+  `.backup`).
 - **A dry run still opens the target.** Opening a backend may create files, for instance SQLite's
   database. A normal run also writes two probes into the target (a document and a file) and deletes
   them again.
@@ -181,7 +223,7 @@ the machine, so a turn running elsewhere can reach the edge while the move is st
   while a quiescent-edge flusher runs. A catch-up pass longer than that is logged as a warning: work
   admitted after the bound could write to the old backend after the pass has read it. A move copies only
   out of the backend in use, so to pick such a write up, restart on the old backend and move again.
-- One move at a time per process.
+- One copy or restore at a time per process.
 
 ## Development
 

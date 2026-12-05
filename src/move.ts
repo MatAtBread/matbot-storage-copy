@@ -41,6 +41,15 @@ export interface MoveOptions {
   /** Delete from the target what was synced once and has since been deleted at the source, as far as
    *  `conflicts` allows. Off, such an item is only counted (`goneFromSource`). */
   deletions?:  boolean | undefined;
+  /** Only these item ids, documents and files alike: a selective restore. */
+  ids?:        readonly string[] | undefined;
+  /**
+   * Runs the work on one item (its read, decision and write) where it may safely run, or reports the
+   * item `busy` and runs nothing. A restore's sessions go through the session's runner.
+   */
+  serialise?:  ((namespace: string, id: string, work: () => Promise<void>) => Promise<'ran' | 'busy'>) | undefined;
+  /** Why a namespace is not to be visited, or undefined. `named`: the caller listed it in `namespaces`. */
+  skip?:       ((namespace: string, named: boolean) => string | undefined) | undefined;
   signal?:     AbortSignal | undefined;
 }
 
@@ -59,6 +68,8 @@ export interface Tally {
   goneFromSource: number;
   /** Of those, deleted from the target. */
   deleted:   number;
+  /** Left alone because a turn of that session was running: see `MoveOptions.serialise`. */
+  busy?:     Sample;
 }
 
 export interface NamespaceReport extends Tally { namespace: string }
@@ -69,6 +80,8 @@ export interface MoveReport {
   dryRun:     boolean;
   namespaces: NamespaceReport[];
   files:      FilesReport;
+  /** Namespaces not visited, and why. */
+  skipped?:   { namespace: string; reason: string }[];
   aborted?:   true;
 }
 
@@ -114,7 +127,7 @@ function fail(t: Tally, id: string, e: unknown): void {
  * document onto itself, report all of it unchanged, and — asked to switch — swap the machine onto a
  * second connection to the same data.
  */
-export async function assertDistinct(source: Source, target: StorageBackend): Promise<void> {
+export async function assertDistinct(source: Source, target: Source): Promise<void> {
   const id = `probe-${crypto.randomUUID()}`;
   const there = target.createStore<Doc>(LEDGER_NS);
   await there.set(id, { id, version: crypto.randomUUID() });
@@ -175,7 +188,7 @@ function aborted(signal: AbortSignal | undefined): boolean {
  * Idempotent: an item whose content already matches is never rewritten, so a second run copies exactly
  * what changed since the first.
  */
-export async function* move(source: Source, target: StorageBackend, opts: MoveOptions): AsyncGenerator<MoveEvent> {
+export async function* move(source: Source, target: Source, opts: MoveOptions): AsyncGenerator<MoveEvent> {
   const report: MoveReport = { conflicts: opts.conflicts, dryRun: opts.dryRun, namespaces: [], files: { skipped: 'not requested' } };
   if (!opts.dryRun) await assertDistinct(source, target);
 
@@ -192,6 +205,14 @@ export async function* move(source: Source, target: StorageBackend, opts: MoveOp
   // is found through the ledgers instead, or its deletions would never be seen.
   if (opts.namespaces === undefined) names = [...new Set([...names, ...ledgers.namespaces()])].sort();
   names = names.filter(n => n !== LEDGER_NS && n !== RETIRED_LEDGER_NS);
+  if (opts.skip !== undefined) {
+    const named = new Set(opts.namespaces ?? []);
+    names = names.filter(n => {
+      const reason = opts.skip!(n, named.has(n));
+      if (reason !== undefined) (report.skipped ??= []).push({ namespace: n, reason });
+      return reason === undefined;
+    });
+  }
   const steps = names.length + (opts.files ? 1 : 0);
 
   for (const [i, ns] of names.entries()) {
@@ -211,10 +232,11 @@ export async function* move(source: Source, target: StorageBackend, opts: MoveOp
 }
 
 function summary(what: string, t: Tally): string {
-  return `${what}: ${t.copied} copied, ${t.unchanged} unchanged, ${t.kept} kept, ${t.deleted} deleted, ${t.conflicts.count} conflicts, ${t.failed.count} failed`;
+  return `${what}: ${t.copied} copied, ${t.unchanged} unchanged, ${t.kept} kept, ${t.deleted} deleted, ${t.conflicts.count} conflicts, ${t.failed.count} failed` +
+         (t.busy !== undefined ? `, ${t.busy.count} busy` : '');
 }
 
-async function moveNamespace(source: Source, target: StorageBackend, ledgers: Ledgers, ns: string, r: Tally, opts: MoveOptions): Promise<void> {
+async function moveNamespace(source: Source, target: Source, ledgers: Ledgers, ns: string, r: Tally, opts: MoveOptions): Promise<void> {
   const from = source.createStore<Doc>(ns);
   const to   = target.createStore<Doc>(ns);
   const entries = ledgers.entries(nsKind(ns));
@@ -223,10 +245,10 @@ async function moveNamespace(source: Source, target: StorageBackend, ledgers: Le
   let dirty = false;
 
   try {
-    for await (const doc of allDocs(from)) {
+    for await (const doc of opts.ids !== undefined ? byIds(from, opts.ids) : allDocs(from)) {
       if (aborted(opts.signal)) return;
       seen.add(doc.id);
-      try {
+      await serialised(ns, doc.id, r, opts, async () => { try {
         const there  = await to.get(doc.id);
         const synced = entries[doc.id]?.hash;
         const s: Side = { hash: documentHash(doc), time: timeOf(doc) };
@@ -243,10 +265,10 @@ async function moveNamespace(source: Source, target: StorageBackend, ledgers: Le
         if (next !== synced && next !== undefined) { entries[doc.id] = { hash: next, at: now }; dirty = true; }
       } catch (e) {
         fail(r, doc.id, e);
-      }
+      } });
     }
     if (!aborted(opts.signal)) {
-      dirty = await settleGone(entries, seen, r, opts, async id => {
+      dirty = await settleGone(ns, entries, seen, r, opts, async id => {
         const there = await to.get(id);
         return there === null ? null : {
           hash: documentHash(there),
@@ -270,17 +292,18 @@ type Remaining = { hash: string; remove: () => Promise<void> } | null;
  * as `decideDeletion` allows. An entry that names nothing on either side any more is dropped, whatever
  * the option: there is no baseline left to keep. Returns whether the entries changed.
  */
-async function settleGone(entries: Record<string, Entry>, seen: Set<string>, r: Tally, opts: MoveOptions,
+async function settleGone(ns: string, entries: Record<string, Entry>, seen: Set<string>, r: Tally, opts: MoveOptions,
                           remaining: (id: string) => Promise<Remaining>): Promise<boolean> {
   let dirty = false;
+  const only = opts.ids !== undefined ? new Set(opts.ids) : undefined;
   for (const [id, e] of Object.entries(entries)) {
-    if (seen.has(id)) continue;
+    if (seen.has(id) || only?.has(id) === false) continue;
     if (aborted(opts.signal)) break;
     r.goneFromSource++;
-    try {
+    await serialised(ns, id, r, opts, async () => { try {
       const there = await remaining(id);
-      if (there === null) { delete entries[id]; dirty = true; continue; }
-      if (opts.deletions !== true) continue;
+      if (there === null) { delete entries[id]; dirty = true; return; }
+      if (opts.deletions !== true) return;
       const outcome: DeletionOutcome = decideDeletion(there.hash, e.hash, opts.conflicts);
       switch (outcome.action) {
         case 'delete':
@@ -294,12 +317,31 @@ async function settleGone(entries: Record<string, Entry>, seen: Set<string>, r: 
       }
     } catch (err) {
       fail(r, id, err);
-    }
+    } });
   }
   return dirty;
 }
 
-async function moveFiles(source: Source, target: StorageBackend, ledgers: Ledgers, opts: MoveOptions): Promise<FilesReport> {
+async function serialised(ns: string, id: string, r: Tally, opts: MoveOptions, work: () => Promise<void>): Promise<void> {
+  if (opts.serialise === undefined) return work();
+  if (await opts.serialise(ns, id, work) === 'busy') note(r.busy ??= { count: 0, ids: [] }, id);
+}
+
+async function* byIds<T extends Doc>(store: Store<T>, ids: readonly string[]): AsyncIterable<T> {
+  for (const id of ids) {
+    const doc = await store.get(id);
+    if (doc !== null) yield doc;
+  }
+}
+
+async function* filesByIds(files: FileStore, ids: readonly string[]): AsyncIterable<FileHandle> {
+  for (const id of ids) {
+    const file = await files.get(id);
+    if (file !== null) yield file;
+  }
+}
+
+async function moveFiles(source: Source, target: Source, ledgers: Ledgers, opts: MoveOptions): Promise<FilesReport> {
   // A dry run writes no probe; it reports what a store keeping ids would be sent.
   const keeping = opts.dryRun ? 'id' : await keepsFileIds(target.fileStore);
   if (keeping === undefined) {
@@ -316,7 +358,7 @@ async function moveFiles(source: Source, target: StorageBackend, ledgers: Ledger
   let dirty = false;
 
   try {
-    for await (const file of source.fileStore.list()) {
+    for await (const file of opts.ids !== undefined ? filesByIds(source.fileStore, opts.ids) : source.fileStore.list()) {
       if (aborted(opts.signal)) return r;
       seen.add(file.id);
       try {
@@ -335,7 +377,7 @@ async function moveFiles(source: Source, target: StorageBackend, ledgers: Ledger
       }
     }
     if (!aborted(opts.signal)) {
-      dirty = await settleGone(entries, seen, r, opts, async id => {
+      dirty = await settleGone(FILES, entries, seen, r, opts, async id => {
         const there = await target.fileStore.get(id);
         // A file has no version to delete against; its hash was read a moment before.
         return there === null ? null : { hash: await fileHash(there, opts.signal), remove: () => target.fileStore.delete(id) };

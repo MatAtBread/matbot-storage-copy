@@ -1,6 +1,6 @@
 import { PLUGIN_API_VERSION, currentPrincipal, invokeTool, onContextQuiesce, refusalMessage, runAs, toolResult } from '@matatbread/matbot-plugin-api';
 import type {
-  MatbotMachine, MatbotPluginSpec, Principal, StorageBackend, Tool, ToolContext, ToolContract, ToolEvent, ToolResultOf,
+  MatbotMachine, MatbotPluginSpec, Principal, StorageBackend, Store, Tool, ToolContext, ToolContract, ToolEvent, ToolResultOf,
 } from '@matatbread/matbot-plugin-api';
 import type { ConflictPolicy } from './decide.ts';
 import { complete, move, pin, SameMediumError, type MoveReport, type Source } from './move.ts';
@@ -16,7 +16,11 @@ declare module '@matatbread/matbot-plugin-api' {
           action: 'copy'; target: string; dataDir?: string; conflicts?: ConflictPolicy;
           namespaces?: string[]; files?: boolean; deletions?: boolean; dryRun?: boolean; switch?: boolean;
         }>
-      | ToolContract<{ running: boolean; last?: MoveResult }, { action: 'status' }>;
+      | ToolContract<RestoreResult, {
+          action: 'restore'; from: string; dataDir?: string; conflicts?: ConflictPolicy;
+          namespaces?: string[]; ids?: string[]; files?: boolean; deletions?: boolean; dryRun?: boolean;
+        }>
+      | ToolContract<{ running: boolean; last?: MoveResult | RestoreResult }, { action: 'status' }>;
   }
 }
 
@@ -52,15 +56,28 @@ export interface MoveResult extends MoveReport {
   switch?:   SwitchState;
 }
 
+export interface RestoreResult extends MoveReport {
+  from:      string;
+  dataDir:   string;
+  /** Who ran the restore: what was written is what the backend in use shows this principal. */
+  principal: string;
+  /**
+   * Whether the plugins that read the storage once, at start, were told to read it again. `reloaded`
+   * when something was written and the host could be told; otherwise what has to happen instead.
+   */
+  reload:    'reloaded' | 'nothing written' | string;
+}
+
 type StorageCopyAction =
   | { action: 'copy'; target: string; dataDir?: string; conflicts?: ConflictPolicy; namespaces?: string[]; files?: boolean; deletions?: boolean; dryRun?: boolean; switch?: boolean }
+  | { action: 'restore'; from: string; dataDir?: string; conflicts?: ConflictPolicy; namespaces?: string[]; ids?: string[]; files?: boolean; deletions?: boolean; dryRun?: boolean }
   | { action: 'status' };
 
 let machine: MatbotMachine | undefined;
 // One at a time: two moves into one target would race each other's ledger, and a scheduled switch holds
 // this until it has landed or been abandoned.
 let running = false;
-let last: MoveResult | undefined;
+let last: MoveResult | RestoreResult | undefined;
 let pendingSwitch: { cancel: () => void; target: StorageBackend } | undefined;
 
 const POLICIES: readonly ConflictPolicy[] = ['latest', 'source', 'dest'];
@@ -70,7 +87,7 @@ const POLICIES: readonly ConflictPolicy[] = ['latest', 'source', 'dest'];
 // target. Said, because it is otherwise silent.
 const BARRIER_MS = 2_000;
 
-async function* drain(source: Source, target: StorageBackend, opts: Parameters<typeof move>[2]): AsyncGenerator<ToolEvent<never>, MoveReport> {
+async function* drain(source: Source, target: Source, opts: Parameters<typeof move>[2]): AsyncGenerator<ToolEvent<never>, MoveReport> {
   for await (const ev of move(source, target, opts)) {
     if (ev.type === 'done') return ev.report;
     yield { type: 'progress', pct: ev.pct, message: ev.message };
@@ -159,6 +176,67 @@ async function catchUpForPlugin(m: MatbotMachine, source: Source, target: Storag
   });
 }
 
+/**
+ * The storage in use, as a restore writes it: through the machine's stores, never the backend's own, so
+ * a write is checked against a swap like any other (and a session write is announced), and a namespace
+ * the machine keeps from plugins (settings) cannot be opened. Read through the same stores, so the
+ * decision and the write see one thing.
+ */
+function live(m: MatbotMachine, backend: StorageBackend): Source {
+  return {
+    createStore: <T extends { id: string; version: string }>(ns: string): Store<T> =>
+      (ns === 'sessions' && m.sessions !== undefined ? m.sessions : m.createStore<T>(ns)) as Store<T>,
+    fileStore:  backend.fileStore,
+    namespaces: backend.namespaces?.bind(backend),
+  };
+}
+
+/**
+ * A session is written by its runner, between its turns: a turn writes its session back whole when it
+ * ends, so a restore landing under one would be undone, and one queued behind it would undo the turn —
+ * the conversation asking for the restore among them. So a session with a turn in progress is left alone
+ * and reported busy: the write the runner deferred is cancelled before it can start.
+ */
+function sessionsByRunner(m: MatbotMachine): Parameters<typeof move>[2]['serialise'] {
+  const run = m.run;
+  if (run === undefined) return undefined;
+  return async (ns, id, work) => {
+    if (ns !== 'sessions') { await work(); return 'ran'; }
+    let cancelled = false;
+    const w = run.write(id, async () => { if (!cancelled) await work(); return true; }, `storage_copy: restoring session ${id} lost every attempt`);
+    if (w.deferred) { cancelled = true; return 'busy'; }
+    await w.done;
+    return 'ran';
+  };
+}
+
+const PROFILE_REGISTRY = 'profile-registry';
+
+function notRestored(ns: string, named: boolean): string | undefined {
+  // The machine refuses a plugin this namespace, and a restore must not be the way round it: it holds every
+  // plugin's settings, the permission gate's standing answers among them, so a backup's would be granted.
+  if (ns.toLowerCase() === 'settings') return 'every plugin\'s settings, the permission gate\'s standing answers among them; no plugin may write them';
+  if (!/^[\w-]+$/.test(ns)) return 'not a name the machine opens a store under';
+  if (ns === PROFILE_REGISTRY && !named) return 'which partitions exist and who they belong to; restored only when named in namespaces';
+  return undefined;
+}
+
+/** Ask the plugins that cached the storage at start to read it again: the restore swapped nothing, so nothing else will. */
+function reloadAfter(m: MatbotMachine, report: MoveReport): string {
+  const parts = [...report.namespaces, ...('skipped' in report.files ? [] : [report.files])];
+  if (report.dryRun || parts.every(t => t.copied === 0 && t.deleted === 0)) return 'nothing written';
+  // Newer than this plugin's peer range, so read structurally.
+  const invalidate = (m.mounted as { invalidate?: (key: 'StorageBackend') => void }).invalidate;
+  const registry = report.namespaces.some(n => n.namespace === PROFILE_REGISTRY && (n.copied > 0 || n.deleted > 0))
+    ? ' The profiles backend reads its registry when it opens, so restart for restored profiles to take effect.' : '';
+  if (invalidate === undefined) {
+    return 'This host cannot be told the storage changed, so plugins that read it at start (stored functions, skills) ' +
+           'show what they read then until a restart.' + registry;
+  }
+  invalidate.call(m.mounted, 'StorageBackend');
+  return 'reloaded' + (registry !== '' ? `.${registry}` : '');
+}
+
 const description = `Copy the items the storage backend in use currently shows you — every document namespace and every file visible to whoever runs this — into another storage plugin's backend. Only ever reads the current backend's data.
 
 Two uses, chosen by switch:
@@ -174,6 +252,8 @@ Idempotent: items are compared by content hash, and one already matching is neve
 - dest: the target's copy is kept.
 deletions: also delete from the target what has been deleted here since the two last agreed (under latest, only if the target has not changed it since). Default false: such items are only counted. With conflicts: source, a copy is an exact mirror. Files keep their ids, which session attachments depend on; a target whose file store cannot keep them gets documents only, and says so.
 
+restore (from: a storage plugin, as target is named): the reverse — copy a backup held by that plugin back into the storage in use. Defaults differ: conflicts: source (the backup's copy wins) and deletions: false. ids restores only those items (documents and files); namespaces only those namespaces. Settings are never restored; profile-registry only when named. A session with a turn running — this conversation always — is not written, and is reported busy. Plugins that read the storage at start are told to read it again once the turn ends.
+
 dryRun: report what would happen and write nothing.
 switch: storage_copy adds the target with the plugin tool itself, which asks the person, and switches only if that is accepted; declined, it is a copy and the machine stays where it is. Never call the plugin tool to add the target yourself, before or after. The swap happens once the current turn has finished, after a final catch-up pass, and only if nothing failed or was left in conflict. A host with no plugin tool has no configuration to keep a switch in, and there it lasts until restart. 'status' reports how it went.`;
 
@@ -184,13 +264,15 @@ const storageCopyTool: Tool<ToolResultOf<'storage_copy'>> = {
     type: 'object',
     required: ['action'],
     properties: {
-      action:     { type: 'string', enum: ['copy', 'status'] },
-      target:     { type: 'string', description: 'The storage plugin to copy into: a package name or a path.' },
+      action:     { type: 'string', enum: ['copy', 'restore', 'status'] },
+      target:     { type: 'string', description: 'copy: the storage plugin to copy into: a package name or a path.' },
+      from:       { type: 'string', description: 'restore: the storage plugin holding the backup: a package name or a path.' },
+      ids:        { type: 'array', items: { type: 'string' }, description: 'restore: only these item ids, documents and files.' },
       dataDir:    { type: 'string', description: 'The directory the target keeps its data in. Defaults to this installation\'s data directory.' },
-      conflicts:  { type: 'string', enum: [...POLICIES], description: 'How to resolve an item whose content differs on the two sides. Default latest.' },
+      conflicts:  { type: 'string', enum: [...POLICIES], description: 'How to resolve an item whose content differs on the two sides. Default latest for copy, source for restore.' },
       namespaces: { type: 'array', items: { type: 'string' }, description: 'Only these document namespaces. Required when the current backend cannot list its own.' },
       files:      { type: 'boolean', description: 'Copy files as well as documents. Default true; a switch requires it.' },
-      deletions:  { type: 'boolean', description: 'Also delete from the target what was deleted here since the two last agreed. Default false.' },
+      deletions:  { type: 'boolean', description: 'Also delete from the receiving side what was deleted on the other since the two last agreed. Default false.' },
       dryRun:     { type: 'boolean', description: 'Report what would be copied, and write nothing.' },
       switch:     { type: 'boolean', description: 'Default false: copy only, and the machine stays on its current storage. true only when the person explicitly asked to change this machine\'s storage to the target, not merely to move or copy data there.' },
     },
@@ -319,8 +401,69 @@ const storageCopyTool: Tool<ToolResultOf<'storage_copy'>> = {
           return;
         }
 
+        case 'restore': {
+          const conflicts = act.conflicts ?? 'source';
+          if (!POLICIES.includes(conflicts)) { yield { type: 'error', message: `conflicts must be one of ${POLICIES.join(', ')}.`, failure: 'invalid' }; return; }
+          const dataDir = act.dataDir ?? m.dataDir;
+          if (dataDir === undefined) { yield { type: 'error', message: 'This host names no data directory, so pass dataDir for the backup.', failure: 'invalid' }; return; }
+          // A job's process has its own runner and none of its parent's turns, and what it would announce reaches
+          // only itself, so the parent would go on serving what it cached.
+          if (m.isSubAgent()) { yield { type: 'error', message: 'A background job cannot restore: the machine it reports to would not see it.', failure: 'denied' }; return; }
+          if (running) { yield { type: 'error', message: 'A copy or restore is already running, or a switch is waiting for the machine to go quiet. See status.', failure: 'unavailable' }; return; }
+          const backend = m.StorageBackend;
+          if (backend === undefined) { yield { type: 'error', message: 'There is no storage backend in use to restore into.', failure: 'unavailable' }; return; }
+          const dryRun = act.dryRun === true;
+
+          let located: LocatedTarget;
+          const hostLocate = (m.resolver as { locate?: HostLocate } | undefined)?.locate;
+          try { located = await locateTarget(act.from, m.projectDir, hostLocate?.bind(m.resolver)); }
+          catch (e) { yield { type: 'error', message: e instanceof Error ? e.message : String(e), failure: 'invalid' }; return; }
+
+          const named = located.spec === located.path ? `**${located.path}**` : `**"${located.spec}"** (${located.path})`;
+          const deleting = act.deletions === true && !dryRun;
+          const scope = act.ids !== undefined ? `${act.ids.length} named item(s)` : act.namespaces !== undefined ? `the namespaces ${act.namespaces.join(', ')}` : 'all stored data';
+          const decision = await ctx.gate({
+            gate:     deleting ? 'restore-deleting' : 'restore',
+            subject:  located.path,
+            label:    (dryRun ? `Compare ${scope} with the backup in the storage plugin ${named}` :
+                       `Restore ${scope} from the backup in the storage plugin ${named}`) +
+                      ` (data in ${dataDir})?` +
+                      (dryRun ? '' : conflicts === 'source' ? ' Where an item differs, the backup\'s copy replaces the one in use.'
+                        : conflicts === 'latest' ? ' Where an item differs, the side changed since the last copy wins.' : ' Items in use are never overwritten.') +
+                      (deleting ? ' What the backup no longer holds is deleted here too.' : '') +
+                      ` Its package is loaded to do it, with matbot's full access.`,
+            fallback: false,
+          });
+          if (!decision.allowed) { yield { type: 'error', message: refusalMessage(decision), failure: 'denied' }; return; }
+
+          running = true;
+          let backup: StorageBackend | undefined;
+          try {
+            const principal: Principal = currentPrincipal();
+            backup = await openTarget(located, dataDir);
+            const report = yield* drain(backup, live(m, backend), {
+              conflicts, dryRun, files: act.files ?? true, deletions: act.deletions === true,
+              namespaces: act.namespaces, ids: act.ids, signal: ctx.signal,
+              serialise: sessionsByRunner(m), skip: notRestored,
+            });
+            const result: RestoreResult = { ...report, from: act.from, dataDir, principal: principal.id, reload: reloadAfter(m, report) };
+            last = result;
+            yield { type: 'result', value: result };
+          } catch (e) {
+            yield {
+              type: 'error',
+              message: e instanceof Error ? e.message : String(e),
+              ...(e instanceof SameMediumError ? { failure: 'invalid' as const } : {}),
+            };
+          } finally {
+            running = false;
+            if (backup !== undefined) await closeQuietly(backup);
+          }
+          return;
+        }
+
         default:
-          yield { type: 'error', message: `Unknown action "${(act as { action: unknown }).action}". Use copy or status.`, failure: 'invalid' };
+          yield { type: 'error', message: `Unknown action "${(act as { action: unknown }).action}". Use copy, restore or status.`, failure: 'invalid' };
       }
     },
   },
@@ -344,7 +487,7 @@ export const plugin: MatbotPluginSpec = {
     pendingSwitch = undefined;
     if (pending !== undefined) {
       pending.cancel();
-      if (last?.switch?.state === 'scheduled') last.switch = { state: 'abandoned', reason: 'storage-copy was unloaded before the machine went quiet' };
+      if (last !== undefined && 'switch' in last && last.switch?.state === 'scheduled') last.switch = { state: 'abandoned', reason: 'storage-copy was unloaded before the machine went quiet' };
       running = false;
       await closeQuietly(pending.target);
     }
