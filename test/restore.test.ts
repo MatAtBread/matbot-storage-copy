@@ -85,7 +85,7 @@ interface Harness {
   busy: Set<string>; writes: string[];
 }
 
-function harness(o: { invalidate?: boolean; sessionBusy?: string } = {}): Harness {
+function harness(o: { invalidate?: boolean; sessionBusy?: string; current?: unknown } = {}): Harness {
   const live = new MapBackend();
   const invalidated: string[] = [];
   const busy = new Set<string>(o.sessionBusy !== undefined ? [o.sessionBusy] : []);
@@ -114,6 +114,7 @@ function harness(o: { invalidate?: boolean; sessionBusy?: string } = {}): Harnes
     resolver:   { locate: async () => FIXTURE.href },
     isSubAgent: () => false,
     tools:      { resolve: () => undefined },
+    ...(o.current !== undefined ? { registeredBy: (k: string) => k === 'StorageBackend' ? o.current : undefined } : {}),
   } as unknown as MatbotMachine;
   return { machine, live, asked: [], invalidated, busy, writes };
 }
@@ -196,4 +197,48 @@ test('restore: a host that cannot be told says what needs a restart', async () =
   await seedBackup(h);
   const { result } = await call(h, { action: 'restore', from: 'backup' });
   assert.match(result!.reload, /until a restart/);
+});
+
+// ── Which storage is in use, and reconcile ──────────────────────────────────────────────────────────
+
+test('status, and every result, name the storage plugin in use', async () => {
+  const current = { plugin: '@x/storage-in-use', specifier: '@x/storage-in-use' };
+  const h = harness({ current: 'host' });
+  const status = await call(h, { action: 'status' }) as { result?: { current?: unknown } };
+  assert.equal(status.result?.current, 'host');
+  const old = harness();
+  assert.equal(((await call(old, { action: 'status' })) as { result?: { current?: unknown } }).result?.current, undefined,
+    'a host that cannot say is not guessed at');
+  // The fixture resolver locates every name to one place, so name the in-use one over another directory.
+  const other = harness({ current });
+  await seedBackup(other);
+  const { result } = await call(other, { action: 'restore', from: 'backup', dataDir: '/elsewhere', dryRun: true });
+  assert.deepEqual(result?.current, current);
+});
+
+test('copy, restore and reconcile refuse the storage in use by name', async () => {
+  const h = harness({ current: { plugin: 'in-use', specifier: 'in-use' } });
+  for (const input of [
+    { action: 'copy', target: 'backup' }, { action: 'restore', from: 'backup' }, { action: 'reconcile', with: 'backup' },
+  ]) {
+    const { error } = await call(h, input);
+    assert.match(error ?? '', /is the storage in use \(in-use/, input.action);
+  }
+  assert.deepEqual(h.asked, [], 'refused before anyone is asked');
+});
+
+test('reconcile is gated, writes nothing to either side, and closes the other backend', async () => {
+  const h = harness();
+  await seedBackup(h);
+  const before = h.live.writes() + held.backend.writes();
+  const out = await call(h, { action: 'reconcile', with: 'backup' }) as unknown as { result?: import('../src/index.ts').ReconcileResult; error?: string };
+  assert.equal(out.error, undefined);
+  assert.equal(h.asked[0]?.gate, 'reconcile');
+  assert.equal(h.live.writes() + held.backend.writes(), before);
+  const sessions = out.result!.namespaces.find(n => n.namespace === 'sessions')!;
+  assert.equal(sessions.here.changed.count, 2, 'both sessions changed here since the backup');
+  assert.ok(out.result!.namespaces.some(n => n.namespace === 'settings'), 'a comparison may read settings; only restore will not write them');
+  assert.deepEqual(h.writes, [], 'nothing goes through the runner');
+  assert.deepEqual(h.invalidated, []);
+  assert.equal(held.backend.closed, true);
 });

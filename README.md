@@ -11,7 +11,7 @@ different data copies the caller's view, and the report names the caller.
 
 A `copy` only ever **reads** the backend in use; the one thing it writes there is its own identity
 (below). A `restore` writes into it, under its own gate. Neither deletes anything unless asked to
-(`deletions`).
+(`deletions`). A `reconcile` compares the two both ways and writes nothing to either.
 
 ## Use cases
 
@@ -25,7 +25,9 @@ A `copy` only ever **reads** the backend in use; the one thing it writes there i
 | Bring back one deleted session or file | `restore`, `ids: [...]` | `source` (the default) is what brings back an item deleted here: `latest` and `dest` both treat that deletion as this side's choice |
 | Merge two backends | `copy` then `restore`, both `conflicts: 'latest'` | Each side gets what changed on the other since they last agreed; changed on both is reported as a conflict. Add `deletions: true` to carry deletions both ways |
 | Fill in what is missing, overwriting nothing | either, `conflicts: 'dest'` | Adds items the receiving side never had; keeps everything it has, and everything it deleted |
-| See what any of these would do | add `dryRun: true` | Writes nothing (but opens the other backend) |
+| See how the two differ, both ways | `reconcile` with `with` | Which side changed what since they last agreed, with each side's `updatedAt`, and what `copy` and `restore` under `latest` would each do ([Reconciling](#reconciling)) |
+| See what one of these would do | add `dryRun: true` | Writes nothing (but opens the other backend) |
+| Find out which storage is in use | `status` | `current` names the plugin, or `'host'` for the machine's own. Every result carries it too |
 
 ## Install
 
@@ -46,7 +48,8 @@ Node only.
 |---|---|
 | `copy` | Copy the current backend into `target` |
 | `restore` | Copy a backup held by `from` back into the current backend (below) |
-| `status` | Whether a copy or restore is running, and the last one's report, including how a switch went |
+| `reconcile` | Compare the current backend with `with`, both ways, writing nothing (below) |
+| `status` | Which storage plugin is in use (`current`), whether a copy or restore is running, and the last one's report, including how a switch went |
 
 `copy` parameters:
 
@@ -68,8 +71,15 @@ matbot source checkout that includes a plugin under `plugins/` named by its pack
 
 It is opened the same way the host opens a storage plugin at boot: its exported
 `plugin.storageBackend.open(dataDir)`. The plugin itself is not loaded, so none of its `setup()`
-runs. Opening it runs that package's code with matbot's full access, so every `copy` and `restore` passes through
-the permission gate (`storage_copy.copy`; `storage_copy.copy-deleting` with `deletions`; `storage_copy.switch` when switching), keyed by the target.
+runs. Opening it runs that package's code with matbot's full access, so every `copy`, `restore` and `reconcile` passes through
+the permission gate (`storage_copy.copy`; `storage_copy.copy-deleting` with `deletions`; `storage_copy.switch` when switching;
+`storage_copy.reconcile`), keyed by the target.
+
+**The storage in use is refused by name.** `current`, which every result carries, is the plugin the machine
+reports as holding `StorageBackend` (`services.registeredBy`, matbot 0.5.4): its package name and the
+specifier it was loaded by. Where `target`, `from` or `with` locates to that plugin and `dataDir` is the
+installation's, the call is refused before anything is asked or opened. The same plugin over another
+`dataDir` is another backend. A copy's probes catch two names for one medium that this cannot see.
 
 ## Idempotent, and by content
 
@@ -223,6 +233,23 @@ remount at the next quiescent edge, after the restoring turn. `reload` in the re
 on an older host, that they show what they read until a restart. A restore run in a background job is
 refused: neither its session writes nor that reload would reach the machine it reports to.
 
+## Reconciling
+
+`reconcile` reads both backends and both ledgers and reports, per namespace and for files:
+
+| Field | Meaning |
+|---|---|
+| `same` | How many items match |
+| `here.new` / `.changed` / `.deleted` | Changed in the storage in use since the two last agreed. A `copy` would carry them there |
+| `there.new` / `.changed` / `.deleted` | Changed in the other since. A `restore` would bring them here |
+| `both` | Changed on both sides, or deleted on one and changed on the other |
+| `unsynced.newerHere` / `.newerThere` / `.undated` | Different, with no record of the two ever agreeing, split by whose `updatedAt` is later |
+| `latest.copy` / `latest.restore` | What each direction would `write`, `delete` (with `deletions: true`) and leave as a `conflict`, under `conflicts: 'latest'` |
+
+Each list carries the count and up to 20 items, each with its `updatedAt` on either side (files have
+none). `toLevel` puts the two `latest` lines in a sentence each. Parameters: `with` (named as `target` is),
+`dataDir`, `namespaces`, `files`.
+
 ## Limits
 
 - **What is visible, not what is stored.** A move reads through the store interfaces like any other
@@ -301,6 +328,22 @@ the current backend returns early), and registering a wrapper would close the li
 plugin own the registration, reverting the machine to its boot backend when it is unloaded. So matbot
 0.5.4 added `services.mounted.invalidate(key)`, a remount without a swap. On an older host the result says
 which plugins need a restart.
+
+**`current` comes from core, not from looking** (2026-12-06). A model asked which backend was in use
+went by which database file had been written most recently, then named the wrong plugin as the copy target.
+`plugin list` had badged both storage plugins with `StorageBackend` (the one opened at boot and the one
+that displaced it), so nothing it could see said otherwise. The answer was in core's registry and exposed
+nowhere, so matbot 0.5.4 added `services.registeredBy(key)`, `displaced` in `plugin list`, and
+`about_matbot`'s `services`. storage-copy reports it and refuses the plugin in use as a target by name. It
+reads `registeredBy` structurally and omits `current` on an older host rather than guessing.
+
+**`reconcile` is a report, not a third policy** (2026-12-06). It classifies each item by the same three
+hashes `decide` uses, and counts what `copy` and `restore` would do under `latest` by calling `decide`
+itself, so its numbers are what a run would do, not an approximation of it. It writes nothing, not even
+an identity, so a pair never copied between has no baseline and everything that differs is `unsynced`.
+Opening the other backend may still create files, as a dry run's does, and runs its package, so it is
+gated (`storage_copy.reconcile`). It reads `settings` like any other namespace: only writing a backup's
+`settings` back is dangerous, and that is restore's rule.
 
 **A restore is refused in a background job** (2026-12-05). A job's process has its own session runner
 and none of its parent's turns, and what it announces stays in its own process, so the machine it
