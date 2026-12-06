@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import type { MatbotMachine, PermissionRequest, SessionRunner, ToolContext, ToolEvent } from '@matatbread/matbot-plugin-api';
 import { createConstantPrincipalCarrier, installPrincipalCarrier } from '@matatbread/matbot-plugin-api/host';
 import { move, pin, type MoveOptions, type MoveReport } from '../src/move.ts';
-import { plugin, type RestoreResult } from '../src/index.ts';
+import { plugin, type ReconcileResult, type RestoreResult } from '../src/index.ts';
 import { held } from './fixtures/backup-plugin.ts';
 import { bytes, MapBackend } from './fakes.ts';
 
@@ -241,4 +241,23 @@ test('reconcile is gated, writes nothing to either side, and closes the other ba
   assert.deepEqual(h.writes, [], 'nothing goes through the runner');
   assert.deepEqual(h.invalidated, []);
   assert.equal(held.backend.closed, true);
+});
+
+test('copy and reconcile take ids through the tool; a switch refuses them', async () => {
+  const h = harness();
+  await seedBackup(h);
+  const copied = await call(h, { action: 'copy', target: 'backup', ids: ['n1'], conflicts: 'source', files: false });
+  assert.equal(copied.error, undefined);
+  assert.equal((held.backend!.store('notes').docs.get('n1') as never as { text: string }).text, 'changed since');
+  assert.equal((held.backend!.store('sessions').docs.get('s1') as never as { title: string }).title, 's1 backed up', 'an item not named is left alone');
+  assert.match(String(h.asked.at(-1)?.label), /^Copy 1 named item\(s\) into/);
+
+  const compared = await call(h, { action: 'reconcile', with: 'backup', ids: ['s1'], files: false });
+  const s = (compared.result as unknown as ReconcileResult).namespaces.find(n => n.namespace === 'sessions')!;
+  assert.deepEqual(s.documents!.s1!.differs, ['title']);
+  assert.equal(h.asked.at(-1)?.gate, 'reconcile');
+  assert.match(String(h.asked.at(-1)?.label), /show both sides' copies/);
+
+  const switched = await call(h, { action: 'copy', target: 'backup', ids: ['n1'], switch: true });
+  assert.match(String(switched.error), /takes no ids/);
 });

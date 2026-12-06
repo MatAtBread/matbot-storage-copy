@@ -26,6 +26,8 @@ A `copy` only ever **reads** the backend in use; the one thing it writes there i
 | Merge two backends | `copy` then `restore`, both `conflicts: 'latest'` | Each side gets what changed on the other since they last agreed; changed on both is reported as a conflict. Add `deletions: true` to carry deletions both ways |
 | Fill in what is missing, overwriting nothing | either, `conflicts: 'dest'` | Adds items the receiving side never had; keeps everything it has, and everything it deleted |
 | See how the two differ, both ways | `reconcile` with `with` | Which side changed what since they last agreed, with each side's `updatedAt`, and what `copy` and `restore` under `latest` would each do ([Reconciling](#reconciling)) |
+| Look at both copies of a few items | `reconcile`, `ids: [...]` | Each side's document and the top-level fields that differ |
+| Settle items the two never agreed on | `copy` or `restore`, `ids: [...]`, `conflicts: 'source'` | `copy` keeps this side's, `restore` the backup's. Either records that the two agreed, so the item leaves `unsynced` for good ([Never agreed](#never-agreed)) |
 | See what one of these would do | add `dryRun: true` | Writes nothing (but opens the other backend) |
 | Find out which storage is in use | `status` | `current` names the plugin, or `'host'` for the machine's own. Every result carries it too |
 
@@ -59,6 +61,7 @@ Node only.
 | `dataDir` | the installation's | Where the target keeps its data |
 | `conflicts` | `latest` | How an item that differs on the two sides is resolved (below) |
 | `namespaces` | all | Only these namespaces. Required if the current backend cannot list its own |
+| `ids` | all | Only these item ids, documents and files alike. Deletions are limited to them too. Not with `switch` |
 | `files` | `true` | Copy files too |
 | `deletions` | `false` | Also delete from the target what was deleted at the source since the two last agreed (below) |
 | `dryRun` | `false` | Decide and report everything; write nothing |
@@ -248,7 +251,29 @@ refused: neither its session writes nor that reload would reach the machine it r
 
 Each list carries the count and up to 20 items, each with its `updatedAt` on either side (files have
 none). `toLevel` puts the two `latest` lines in a sentence each. Parameters: `with` (named as `target` is),
-`dataDir`, `namespaces`, `files`.
+`dataDir`, `namespaces`, `ids`, `files`.
+
+With `ids`, only those items are read (by `get`, not by scanning a namespace), and the report is about them
+alone. Each namespace holding any of them carries `documents`, one entry per id:
+
+| Field | Meaning |
+|---|---|
+| `here` / `there` | `{ doc, elided? }` as that side holds it, or `null` where it has none. A file's `doc` is its metadata, never its bytes |
+| `differs` | Where both sides hold a document: the top-level fields whose content differs, compared as the content hash compares them, so never `version` |
+
+A document whose JSON is over 64KB comes back without its fields over 2KB, each named in `elided` with its
+size, so a long session still shows its title and whether its `messages` differ. It is asked under
+`storage_copy.reconcile`, as any reconcile is.
+
+### Never agreed
+
+An item that differs on two backends with no record of their agreeing (`unsynced`) can be ordered only by
+`updatedAt`. Where neither side has one, or both have the same one (a field changed without the time being
+moved on, as a job's `lastRun` is), it is `undated`, and stays so: `copy` under `latest` reports it a
+conflict and records nothing, and `dest` keeps the receiving side's without recording anything either.
+Only writing one side over the other says the two agreed. So settle each such item once, with `ids` and
+`conflicts: 'source'`, by `copy` (this side's wins) or `restore` (the backup's). From then on a change on
+either side is a change since they agreed, and `latest` takes it.
 
 ## Limits
 
@@ -344,6 +369,15 @@ an identity, so a pair never copied between has no baseline and everything that 
 Opening the other backend may still create files, as a dry run's does, and runs its package, so it is
 gated (`storage_copy.reconcile`). It reads `settings` like any other namespace: only writing a backup's
 `settings` back is dangerous, and that is restore's rule.
+
+**`ids` on `reconcile` returns documents, under the same gate** (2026-12-06). A UI showing what differs
+had read each item through its own namespace's tool, which reads the storage in use only: an item that
+existed only in the backup showed nothing, and one changed in the backup showed this side's copy under a
+heading about the other. The documents are returned only for ids named, since the report itself can list
+thousands of items. Which fields differ is computed here, from the same canonical form the content hash
+uses, so the answer agrees with the classification, and a caller does not have to reproduce it. The gate
+is reconcile's own, because what it asks about is the other plugin's package being run, which is the same
+act, and the data is the person's own.
 
 **A restore is refused in a background job** (2026-12-05). A job's process has its own session runner
 and none of its parent's turns, and what it announces stays in its own process, so the machine it

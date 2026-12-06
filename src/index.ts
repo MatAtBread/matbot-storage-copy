@@ -9,21 +9,21 @@ import { locateTarget, openTarget, type HostLocate, type LocatedTarget } from '.
 
 export type { ConflictPolicy } from './decide.ts';
 export type { MoveReport, NamespaceReport, FilesReport, Tally, Sample } from './move.ts';
-export type { ReconcileReport, ReconcileTally, NamespaceReconcile, FilesReconcile, Item, Items, Moved, Outcomes } from './reconcile.ts';
+export type { ReconcileReport, ReconcileTally, NamespaceReconcile, FilesReconcile, Item, Items, Moved, Outcomes, Pair, Shown } from './reconcile.ts';
 
 declare module '@matatbread/matbot-plugin-api' {
   interface ToolContracts {
     storage_copy:
       | ToolContract<MoveResult, {
           action: 'copy'; target: string; dataDir?: string; conflicts?: ConflictPolicy;
-          namespaces?: string[]; files?: boolean; deletions?: boolean; dryRun?: boolean; switch?: boolean;
+          namespaces?: string[]; ids?: string[]; files?: boolean; deletions?: boolean; dryRun?: boolean; switch?: boolean;
         }>
       | ToolContract<RestoreResult, {
           action: 'restore'; from: string; dataDir?: string; conflicts?: ConflictPolicy;
           namespaces?: string[]; ids?: string[]; files?: boolean; deletions?: boolean; dryRun?: boolean;
         }>
       | ToolContract<ReconcileResult, {
-          action: 'reconcile'; with: string; dataDir?: string; namespaces?: string[]; files?: boolean;
+          action: 'reconcile'; with: string; dataDir?: string; namespaces?: string[]; ids?: string[]; files?: boolean;
         }>
       | ToolContract<{ running: boolean; current?: Current; last?: MoveResult | RestoreResult }, { action: 'status' }>;
   }
@@ -90,9 +90,9 @@ export interface RestoreResult extends MoveReport {
 }
 
 type StorageCopyAction =
-  | { action: 'copy'; target: string; dataDir?: string; conflicts?: ConflictPolicy; namespaces?: string[]; files?: boolean; deletions?: boolean; dryRun?: boolean; switch?: boolean }
+  | { action: 'copy'; target: string; dataDir?: string; conflicts?: ConflictPolicy; namespaces?: string[]; ids?: string[]; files?: boolean; deletions?: boolean; dryRun?: boolean; switch?: boolean }
   | { action: 'restore'; from: string; dataDir?: string; conflicts?: ConflictPolicy; namespaces?: string[]; ids?: string[]; files?: boolean; deletions?: boolean; dryRun?: boolean }
-  | { action: 'reconcile'; with: string; dataDir?: string; namespaces?: string[]; files?: boolean }
+  | { action: 'reconcile'; with: string; dataDir?: string; namespaces?: string[]; ids?: string[]; files?: boolean }
   | { action: 'status' };
 
 let machine: MatbotMachine | undefined;
@@ -252,6 +252,10 @@ async function inUse(m: MatbotMachine, located: LocatedTarget, dataDir: string, 
     : undefined;
 }
 
+function scopeOf(ids: readonly string[] | undefined, namespaces: readonly string[] | undefined): string {
+  return ids !== undefined ? `${ids.length} named item(s)` : namespaces !== undefined ? `the namespaces ${namespaces.join(', ')}` : 'all stored data';
+}
+
 const PROFILE_REGISTRY = 'profile-registry';
 
 function notRestored(ns: string, named: boolean): string | undefined {
@@ -285,9 +289,10 @@ Choose by what the person wants:
 - Back up, staying where we are: action copy, target. What "copy", "export", "back up", "move" or "migrate my data to X" asks for. Run again to update the backup; only what changed is copied. For an exact mirror add conflicts: source and deletions: true.
 - Move onto a new backend: action copy, target, switch: true. Copies, then the machine runs on the target from then on. Only when the person explicitly asks to change the storage this machine runs on ("switch storage to X", "run on X from now on"); moving data to X does not say it. When unsure, copy without switch: a later switch copies only what changed, whereas a switch cannot be taken back without the person.
 - Restore from a backup: action restore, from. Writes the backup back into the storage in use; where an item differs the backup's copy wins, and nothing is deleted unless deletions: true. ids restores just those items, e.g. one deleted session or file.
+- Settle items the two disagree on, one side at a time: copy (this side wins) or restore (the backup's wins) with ids and conflicts: source. Once written, the two have agreed, so later changes to either are ordered by latest.
 - Merge two backends: copy, then restore, both with conflicts: latest. Each side gets what changed on the other since they last agreed; what changed on both is reported as a conflict. deletions: true carries deletions both ways.
 - Fill in what is missing without overwriting anything: conflicts: dest.
-- See how the two differ, both ways, before choosing: action reconcile, with. Writes nothing to either. Reports, per namespace and for files, what changed on each side since the two last agreed (new, changed, deleted, with each side's updatedAt), what changed on both, what differs with no record of their ever agreeing, and what copy and restore under latest would each do (toLevel).
+- See how the two differ, both ways, before choosing: action reconcile, with. Writes nothing to either. Reports, per namespace and for files, what changed on each side since the two last agreed (new, changed, deleted, with each side's updatedAt), what changed on both, what differs with no record of their ever agreeing, and what copy and restore under latest would each do (toLevel). With ids it reads only those items and returns both sides' documents (documents, per namespace: here, there, and the top-level fields that differ); large fields of a large document are left out and named in elided.
 - Preview any one of these: dryRun: true.
 - Which storage is in use: action status (current names its plugin; 'host' is the machine's own). Every result reports it too. Never judge it by which files look recently written; and copy, restore and reconcile refuse the storage in use by name.
 
@@ -314,7 +319,7 @@ const storageCopyTool: Tool<ToolResultOf<'storage_copy'>> = {
       target:     { type: 'string', description: 'copy: the storage plugin to copy into: a package name or a path.' },
       from:       { type: 'string', description: 'restore: the storage plugin holding the backup: a package name or a path.' },
       with:       { type: 'string', description: 'reconcile: the storage plugin to compare with: a package name or a path.' },
-      ids:        { type: 'array', items: { type: 'string' }, description: 'restore: only these item ids, documents and files (e.g. one session to bring back).' },
+      ids:        { type: 'array', items: { type: 'string' }, description: 'Only these item ids, documents and files. restore: e.g. one session to bring back. copy: e.g. one item to settle in this side\'s favour. reconcile: also return both sides\' documents.' },
       dataDir:    { type: 'string', description: 'The directory the target keeps its data in. Defaults to this installation\'s data directory.' },
       conflicts:  { type: 'string', enum: [...POLICIES], description: 'How to resolve an item whose content differs on the two sides. Default latest for copy, source for restore.' },
       namespaces: { type: 'array', items: { type: 'string' }, description: 'Only these document namespaces. Required when the current backend cannot list its own.' },
@@ -348,6 +353,7 @@ const storageCopyTool: Tool<ToolResultOf<'storage_copy'>> = {
           if (act.switch === true) {
             if (dryRun) { yield { type: 'error', message: 'A dry run cannot switch.', failure: 'invalid' }; return; }
             if (!files) { yield { type: 'error', message: 'A switch needs files copied too, or the machine would come up without its attachments.', failure: 'invalid' }; return; }
+            if (act.ids !== undefined) { yield { type: 'error', message: 'A switch copies everything, so it takes no ids.', failure: 'invalid' }; return; }
             if (m.isSubAgent()) { yield { type: 'error', message: 'A background job cannot switch storage: only its own process would move.', failure: 'denied' }; return; }
           }
           if (running) { yield { type: 'error', message: 'A copy is already running, or a switch is waiting for the machine to go quiet. See status.', failure: 'unavailable' }; return; }
@@ -368,11 +374,12 @@ const storageCopyTool: Tool<ToolResultOf<'storage_copy'>> = {
           const named = located.spec === located.path ? `**${located.path}**` : `**"${located.spec}"** (${located.path})`;
           // Deleting is its own gate, so a standing answer for copies does not stand for one that deletes.
           const deleting = act.deletions === true && !dryRun;
+          const scope = scopeOf(act.ids, act.namespaces);
           const decision = await ctx.gate({
             gate:     act.switch === true ? 'switch' : deleting ? 'copy-deleting' : 'copy',
             subject:  located.path,
-            label:    (dryRun ? `Compare the stored data with the storage plugin ${named}` :
-                       `Copy all stored data into the storage plugin ${named}`) +
+            label:    (dryRun ? `Compare ${scope} with the storage plugin ${named}` :
+                       `Copy ${scope} into the storage plugin ${named}`) +
                       ` (data in ${dataDir})?` +
                       (deleting ? ' What has been deleted here since the two last agreed is deleted there too.' : '') +
                       ` Its package is loaded to do it, with matbot's full access.` +
@@ -390,7 +397,7 @@ const storageCopyTool: Tool<ToolResultOf<'storage_copy'>> = {
             const pinned = pin(source);
             const principal: Principal = currentPrincipal();
             target = await openTarget(located, dataDir);
-            const opts = { conflicts, dryRun, files, deletions: act.deletions === true, namespaces: act.namespaces, signal: ctx.signal };
+            const opts = { conflicts, dryRun, files, deletions: act.deletions === true, namespaces: act.namespaces, ids: act.ids, signal: ctx.signal };
             const report = yield* drain(pinned, target, opts);
             const result: MoveResult = { ...report, target: act.target, dataDir, principal: principal.id, ...(current !== undefined ? { current } : {}) };
             last = result;
@@ -477,7 +484,7 @@ const storageCopyTool: Tool<ToolResultOf<'storage_copy'>> = {
 
           const named = located.spec === located.path ? `**${located.path}**` : `**"${located.spec}"** (${located.path})`;
           const deleting = act.deletions === true && !dryRun;
-          const scope = act.ids !== undefined ? `${act.ids.length} named item(s)` : act.namespaces !== undefined ? `the namespaces ${act.namespaces.join(', ')}` : 'all stored data';
+          const scope = scopeOf(act.ids, act.namespaces);
           const decision = await ctx.gate({
             gate:     deleting ? 'restore-deleting' : 'restore',
             subject:  located.path,
@@ -535,11 +542,13 @@ const storageCopyTool: Tool<ToolResultOf<'storage_copy'>> = {
           if (clash !== undefined) { yield { type: 'error', message: clash, failure: 'invalid' }; return; }
 
           const named = located.spec === located.path ? `**${located.path}**` : `**"${located.spec}"** (${located.path})`;
-          // Writes nothing, but opening the backend runs its package, which is what is asked.
+          // Writes nothing, but opening the backend runs its package, which is what is asked. Returning the
+          // documents named is the same act: they are this person's data, the half in use readable anyway.
           const decision = await ctx.gate({
             gate:     'reconcile',
             subject:  located.path,
-            label:    `Compare the stored data with the storage plugin ${named} (data in ${dataDir}), both ways? Nothing is ` +
+            label:    `Compare ${scopeOf(act.ids, act.namespaces)} with the storage plugin ${named} (data in ${dataDir}), both ways` +
+                      (act.ids !== undefined ? ', and show both sides\' copies' : '') + `? Nothing is ` +
                       `written to either. Its package is loaded to do it, with matbot's full access.`,
             fallback: false,
           });
@@ -551,7 +560,7 @@ const storageCopyTool: Tool<ToolResultOf<'storage_copy'>> = {
             const here = pin(backend);
             other = await openTarget(located, dataDir);
             yield { type: 'progress', pct: 0, message: `Comparing with ${act.with}.` };
-            const report = await reconcile(here, other, { namespaces: act.namespaces, files: act.files ?? true, signal: ctx.signal });
+            const report = await reconcile(here, other, { namespaces: act.namespaces, ids: act.ids, files: act.files ?? true, signal: ctx.signal });
             yield { type: 'result', value: { ...report, with: act.with, dataDir, principal: principal.id, ...(current !== undefined ? { current } : {}) } };
           } catch (e) {
             yield { type: 'error', message: e instanceof Error ? e.message : String(e) };

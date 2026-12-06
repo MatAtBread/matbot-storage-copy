@@ -1,6 +1,6 @@
-import type { FileStore, Store } from '@matatbread/matbot-plugin-api';
+import type { FileHandle, FileStore, Store } from '@matatbread/matbot-plugin-api';
 import { decide, decideDeletion, type Side } from './decide.ts';
-import { documentHash, fileHash } from './hash.ts';
+import { canonical, documentHash, fileHash } from './hash.ts';
 import { FILES, identity, LEDGER_NS, Ledgers, nsKind, RETIRED_LEDGER_NS } from './ledger.ts';
 import type { Source } from './move.ts';
 
@@ -42,8 +42,20 @@ export interface ReconcileTally {
 
 export interface Outcomes { write: number; delete: number; conflict: number }
 
-export interface NamespaceReconcile extends ReconcileTally { namespace: string }
-export type FilesReconcile = ReconcileTally | { skipped: string };
+/**
+ * One side of an item asked for by id. `doc` is the document as that side holds it, whole when its JSON is
+ * at most `DOC_CAP` bytes; past that, each top-level field over `FIELD_CAP` is left out of `doc` and named
+ * in `elided` with its size, so a large session still shows its title and which fields differ. A file's
+ * `doc` is its metadata, never its bytes.
+ */
+export interface Shown { doc: Record<string, unknown>; elided?: Record<string, { bytes: number }> }
+
+/** Both sides of one item asked for by id, and (for a document on both) the top-level fields that differ,
+ *  compared as `documentHash` compares them, so `version` is never among them. */
+export interface Pair { here: Shown | null; there: Shown | null; differs?: string[] }
+
+export interface NamespaceReconcile extends ReconcileTally { namespace: string; documents?: Record<string, Pair> }
+export type FilesReconcile = (ReconcileTally & { documents?: Record<string, Pair> }) | { skipped: string };
 
 export interface ReconcileReport {
   namespaces: NamespaceReconcile[];
@@ -55,11 +67,18 @@ export interface ReconcileReport {
 
 export interface ReconcileOptions {
   namespaces?: readonly string[] | undefined;
+  /** Only these item ids, each read by `get` rather than by scanning, and returned on both sides
+   *  (`documents`). */
+  ids?:        readonly string[] | undefined;
   files:       boolean;
   signal?:     AbortSignal | undefined;
 }
 
 const SAMPLE = 20;
+/** A document whose JSON is longer than this comes back with its large fields left out. */
+export const DOC_CAP = 64 * 1024;
+/** In a document over `DOC_CAP`, a top-level field whose JSON is longer than this is left out. */
+export const FIELD_CAP = 2 * 1024;
 
 const items = (): Items => ({ count: 0, items: [] });
 const moved = (): Moved => ({ new: items(), changed: items(), deleted: items() });
@@ -139,6 +158,71 @@ async function docsOf(store: Store<Doc>, signal: AbortSignal | undefined): Promi
   return out;
 }
 
+async function docsById(store: Store<Doc>, ids: readonly string[], shown: Map<string, Doc>): Promise<Map<string, Seen>> {
+  const out = new Map<string, Seen>();
+  for (const id of ids) {
+    const d = await store.get(id);
+    if (d === null) continue;
+    const time = timeOf(d);
+    out.set(id, { hash: documentHash(d), ...(time !== undefined ? { time } : {}) });
+    shown.set(id, d);
+  }
+  return out;
+}
+
+const byteLength = (text: string): number => new TextEncoder().encode(text).length;
+
+export function show(doc: Record<string, unknown>): Shown {
+  if (byteLength(canonical(doc)) <= DOC_CAP) return { doc };
+  const kept: Record<string, unknown> = {};
+  const elided: Record<string, { bytes: number }> = {};
+  for (const [k, v] of Object.entries(doc)) {
+    const bytes = byteLength(canonical(v) ?? '');
+    if (bytes > FIELD_CAP) elided[k] = { bytes };
+    else kept[k] = v;
+  }
+  return { doc: kept, elided };
+}
+
+/** The top-level fields whose canonical JSON differs, `version` excepted, as `documentHash` excepts it. */
+export function differs(a: Record<string, unknown>, b: Record<string, unknown>): string[] {
+  return [...new Set([...Object.keys(a), ...Object.keys(b)])]
+    .filter(k => k !== 'version' && canonical(a[k]) !== canonical(b[k]))
+    .sort();
+}
+
+function pairs(here: Map<string, Doc>, there: Map<string, Doc>): Record<string, Pair> {
+  const out: Record<string, Pair> = {};
+  for (const id of new Set([...here.keys(), ...there.keys()])) {
+    const h = here.get(id) as Record<string, unknown> | undefined, t = there.get(id) as Record<string, unknown> | undefined;
+    out[id] = {
+      here:  h === undefined ? null : show(h),
+      there: t === undefined ? null : show(t),
+      ...(h !== undefined && t !== undefined ? { differs: differs(h, t) } : {}),
+    };
+  }
+  return out;
+}
+
+type FileMeta = Record<string, unknown>;
+
+function metaOf(f: FileHandle): FileMeta {
+  const { stream: _stream, ...meta } = f;
+  return meta;
+}
+
+async function filesById(files: FileStore, ids: readonly string[], shown: Map<string, FileMeta>, signal: AbortSignal | undefined): Promise<Map<string, Seen>> {
+  const out = new Map<string, Seen>();
+  for (const id of ids) {
+    if (signal?.aborted === true) break;
+    const f = await files.get(id);
+    if (f === null) continue;
+    out.set(id, { hash: await fileHash(f, signal) });
+    shown.set(id, metaOf(f));
+  }
+  return out;
+}
+
 async function filesOf(files: FileStore, signal: AbortSignal | undefined): Promise<Map<string, Seen>> {
   const out = new Map<string, Seen>();
   for await (const f of files.list()) {
@@ -148,8 +232,11 @@ async function filesOf(files: FileStore, signal: AbortSignal | undefined): Promi
   return out;
 }
 
-function compare(t: ReconcileTally, here: Map<string, Seen>, there: Map<string, Seen>, baseline: Record<string, { hash: string }>): void {
+function compare(t: ReconcileTally, here: Map<string, Seen>, there: Map<string, Seen>, baseline: Record<string, { hash: string }>,
+                 ids: readonly string[] | undefined): void {
+  const only = ids !== undefined ? new Set(ids) : undefined;
   for (const id of new Set([...here.keys(), ...there.keys(), ...Object.keys(baseline)])) {
+    if (only?.has(id) === false) continue;
     classify(t, id, here.get(id), there.get(id), baseline[id]?.hash);
   }
 }
@@ -172,20 +259,44 @@ export async function reconcile(here: Source, there: Source, opts: ReconcileOpti
   }
   names = names.filter(n => n !== LEDGER_NS && n !== RETIRED_LEDGER_NS);
 
+  const ids = opts.ids;
   for (const ns of names) {
     if (opts.signal?.aborted === true) { report.aborted = true; break; }
     const t = tally();
-    compare(t, await docsOf(here.createStore<Doc>(ns), opts.signal), await docsOf(there.createStore<Doc>(ns), opts.signal), ledgers.entries(nsKind(ns)));
-    if (t.same > 0 || differing(t) > 0) report.namespaces.push({ namespace: ns, ...t });
+    const from = here.createStore<Doc>(ns), into = there.createStore<Doc>(ns);
+    if (ids === undefined) {
+      compare(t, await docsOf(from, opts.signal), await docsOf(into, opts.signal), ledgers.entries(nsKind(ns)), undefined);
+      if (t.same > 0 || differing(t) > 0) report.namespaces.push({ namespace: ns, ...t });
+    } else {
+      const h = new Map<string, Doc>(), th = new Map<string, Doc>();
+      compare(t, await docsById(from, ids, h), await docsById(into, ids, th), ledgers.entries(nsKind(ns)), ids);
+      if (t.same > 0 || differing(t) > 0) report.namespaces.push({ namespace: ns, ...t, documents: pairs(h, th) });
+    }
   }
   if (opts.files && report.aborted !== true) {
     const t = tally();
-    compare(t, await filesOf(here.fileStore, opts.signal), await filesOf(there.fileStore, opts.signal), ledgers.entries(FILES));
-    report.files = t;
+    if (ids === undefined) {
+      compare(t, await filesOf(here.fileStore, opts.signal), await filesOf(there.fileStore, opts.signal), ledgers.entries(FILES), undefined);
+      report.files = t;
+    } else {
+      const h = new Map<string, FileMeta>(), th = new Map<string, FileMeta>();
+      compare(t, await filesById(here.fileStore, ids, h, opts.signal), await filesById(there.fileStore, ids, th, opts.signal), ledgers.entries(FILES), ids);
+      report.files = { ...t, documents: filePairs(h, th) };
+    }
   }
   if (opts.signal?.aborted === true) report.aborted = true;
   report.toLevel = toLevel(report);
   return report;
+}
+
+// A file's metadata is shown, but its difference is in the bytes as often as not, which no field names.
+function filePairs(here: Map<string, FileMeta>, there: Map<string, FileMeta>): Record<string, Pair> {
+  const out: Record<string, Pair> = {};
+  for (const id of new Set([...here.keys(), ...there.keys()])) {
+    const h = here.get(id), t = there.get(id);
+    out[id] = { here: h === undefined ? null : { doc: h }, there: t === undefined ? null : { doc: t } };
+  }
+  return out;
 }
 
 function differing(t: ReconcileTally): number {
