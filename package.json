@@ -3,7 +3,7 @@
   "matbotRuntime": [
     "node"
   ],
-  "version": "0.5.1",
+  "version": "0.5.4",
   "engines": {
     "node": ">=24.0.0"
   },
@@ -37,10 +37,10 @@
     "access": "public"
   },
   "peerDependencies": {
-    "@matatbread/matbot-plugin-api": "^0.5.3"
+    "@matatbread/matbot-plugin-api": "^0.5.4"
   },
   "devDependencies": {
-    "@matatbread/matbot-plugin-api": "^0.5.3",
+    "@matatbread/matbot-plugin-api": "^0.5.4",
     "@types/node": "^24.0.0",
     "typescript": "6.0.3"
   }
