@@ -1,4 +1,4 @@
-import type { FileHandle, FileStore, Store } from '@matatbread/matbot-plugin-api';
+import type { FileHandle, ImplementationOf, Store } from '@matatbread/matbot-plugin-api';
 import { decide, decideDeletion, type Side } from './decide.ts';
 import { canonical, documentHash, fileHash } from './hash.ts';
 import { FILES, identity, LEDGER_NS, Ledgers, nsKind, RETIRED_LEDGER_NS } from './ledger.ts';
@@ -211,7 +211,7 @@ function metaOf(f: FileHandle): FileMeta {
   return meta;
 }
 
-async function filesById(files: FileStore, ids: readonly string[], shown: Map<string, FileMeta>, signal: AbortSignal | undefined): Promise<Map<string, Seen>> {
+async function filesById(files: ImplementationOf<'MediaStore'>, ids: readonly string[], shown: Map<string, FileMeta>, signal: AbortSignal | undefined): Promise<Map<string, Seen>> {
   const out = new Map<string, Seen>();
   for (const id of ids) {
     if (signal?.aborted === true) break;
@@ -223,7 +223,7 @@ async function filesById(files: FileStore, ids: readonly string[], shown: Map<st
   return out;
 }
 
-async function filesOf(files: FileStore, signal: AbortSignal | undefined): Promise<Map<string, Seen>> {
+async function filesOf(files: ImplementationOf<'MediaStore'>, signal: AbortSignal | undefined): Promise<Map<string, Seen>> {
   const out = new Map<string, Seen>();
   for await (const f of files.list()) {
     if (signal?.aborted === true) break;

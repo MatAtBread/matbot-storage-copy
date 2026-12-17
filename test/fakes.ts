@@ -1,5 +1,5 @@
 import type {
-  CASResult, FileFilter, FileHandle, FileStore, MimeType, QueryResult, StorageBackend, Store, StoreQuery,
+  CASResult, FileFilter, FileHandle, FileStore, ImplementationOf, MimeType, QueryResult, StorageBackend, Store, StoreQuery,
 } from '@matatbread/matbot-plugin-api';
 
 type Doc = { id: string; version: string };
@@ -30,7 +30,7 @@ interface Stored { meta: Omit<FileHandle, 'stream'>; bytes: Uint8Array }
 
 export type Keeps = 'id' | 'name' | 'none';
 
-export class MapFileStore implements FileStore {
+export class MapFileStore implements ImplementationOf<'MediaStore'> {
   readonly files = new Map<string, Stored>();
   writes = 0;
   // 'id': honours put's `id`, as every matbot store now does. 'name': the name is the id and
