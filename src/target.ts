@@ -1,7 +1,3 @@
-import { createRequire } from 'node:module';
-import { readFile, realpath, stat } from 'node:fs/promises';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { MatbotPluginSpec, StorageBackend } from '@matatbread/matbot-plugin-api';
 
 // The target is named the way `plugins:` names a storage plugin — a package name, or a path to one — and
@@ -15,7 +11,11 @@ import type { MatbotPluginSpec, StorageBackend } from '@matatbread/matbot-plugin
 // second backend over whatever location it is given — which is why the move probes for that case before
 // writing (see `assertDistinct`).
 
-/** Where a target spelled one way or another actually is: the entry module, by its real path. */
+// This module runs in both runtimes. What only Node can do (a lookup in node_modules, a real path on disk)
+// is in ./target-node.ts, imported only when a target needs it, so a browser never loads it.
+
+/** Where a target spelled one way or another actually is: the entry module, by its real path on Node, by
+ *  its URL where it is not a file (the browser bundle's import map). */
 export interface LocatedTarget { spec: string; url: string; path: string }
 
 /**
@@ -40,15 +40,18 @@ export async function locateTarget(spec: string, projectDir: string | undefined,
       if (found === undefined) throw new Error('this installation has no such package (one that would have to be fetched or installed first does not count)');
       url = found;
     } else {
-      url = await locate(spec, projectDir);
+      url = await (await nodeLookup()).locate(spec, projectDir);
     }
   } catch (e) {
     throw new Error(`Could not find "${spec}": ${e instanceof Error ? e.message : String(e)}. Install it in the project, or give a path to it.`);
   }
-  let path: string;
-  try { path = await realpath(fileURLToPath(url)); }
-  catch { throw new Error(`Could not find "${spec}": ${url} does not exist. Install it in the project, or give a path to it.`); }
-  return { spec, url: pathToFileURL(path).href, path };
+  if (!url.startsWith('file:')) return { spec, url, path: url };
+  return { spec, ...await (await nodeLookup()).realFile(spec, url) };
+}
+
+async function nodeLookup(): Promise<typeof import('./target-node.ts')> {
+  try { return await import('./target-node.ts'); }
+  catch (e) { throw new Error(`this host offers no way to locate a plugin (${e instanceof Error ? e.message : String(e)})`); }
 }
 
 export async function openTarget(target: LocatedTarget, location: string): Promise<StorageBackend> {
@@ -64,54 +67,4 @@ export async function openTarget(target: LocatedTarget, location: string): Promi
     throw new Error(`"${target.spec}" cannot open a store at a location of its own (it has no storageBackend.openAt), only its one instance, so it cannot be copied to or from.`);
   }
   return storage.openAt({ location });
-}
-
-const isPath = (spec: string): boolean => spec.startsWith('.') || isAbsolute(spec);
-
-async function locate(spec: string, projectDir: string | undefined): Promise<string> {
-  if (spec.startsWith('file:')) return spec;
-  if (isPath(spec)) {
-    if (!isAbsolute(spec) && projectDir === undefined) throw new Error(`"${spec}" is relative, and this host names no project directory to resolve it from.`);
-    return pathToFileURL(await entryOf(projectDir === undefined ? spec : resolve(projectDir, spec))).href;
-  }
-  if (projectDir !== undefined) {
-    try {
-      return pathToFileURL(createRequire(join(projectDir, 'package.json')).resolve(spec)).href;
-    } catch { /* an import-only export map, or not installed there — look for the directory */ }
-    for (let dir = projectDir; ; dir = dirname(dir)) {
-      const pkg = join(dir, 'node_modules', spec);
-      if (await isDirectory(pkg)) return pathToFileURL(await entryOf(pkg)).href;
-      if (dirname(dir) === dir) break;
-    }
-  }
-  // Resolved from this package's own location: a target installed beside it. Throws if nothing is there.
-  return import.meta.resolve(spec);
-}
-
-async function isDirectory(path: string): Promise<boolean> {
-  try { return (await stat(path)).isDirectory(); } catch { return false; }
-}
-
-// A package directory's ESM entry: its export map's `.` (string, or the import/node/default condition),
-// then `main`, then index.js.
-async function entryOf(path: string): Promise<string> {
-  if (!(await isDirectory(path))) return path;
-  let pkg: { exports?: unknown; main?: string };
-  try { pkg = JSON.parse(await readFile(join(path, 'package.json'), 'utf8')) as typeof pkg; }
-  catch { return join(path, 'index.js'); }
-  const dot = typeof pkg.exports === 'string' ? pkg.exports : (pkg.exports as Record<string, unknown> | undefined)?.['.'];
-  const entry = typeof dot === 'string' ? dot : pick(dot);
-  return join(path, entry ?? pkg.main ?? 'index.js');
-}
-
-function pick(conditions: unknown): string | undefined {
-  if (conditions === null || typeof conditions !== 'object') return undefined;
-  const c = conditions as Record<string, unknown>;
-  for (const key of ['import', 'node', 'default']) {
-    const v = c[key];
-    if (typeof v === 'string') return v;
-    const nested = pick(v);
-    if (nested !== undefined) return nested;
-  }
-  return undefined;
 }

@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { Sha256 } from './sha256.ts';
 import type { FileHandle } from '@matatbread/matbot-plugin-api';
 
 // Content identity, so "unchanged" is decided by what a document says rather than by its version. A
@@ -22,13 +22,13 @@ export function canonical(value: unknown): string {
 // keeps its source's anyway.
 export function documentHash(doc: { version: string }): string {
   const { version: _version, ...content } = doc;
-  return createHash('sha256').update(canonical(content)).digest('hex');
+  return new Sha256().update(canonical(content)).hex();
 }
 
 // The bytes and the metadata a `put` carries. Not `createdAt`, `version` or `size`: no backend lets a put
 // set the first two, and the size is the bytes'.
 export async function fileHash(handle: FileHandle, signal?: AbortSignal): Promise<string> {
-  const h = createHash('sha256');
+  const h = new Sha256();
   h.update(canonical({
     mimeType:  handle.mimeType,
     sessionId: handle.sessionId,
@@ -38,5 +38,5 @@ export async function fileHash(handle: FileHandle, signal?: AbortSignal): Promis
   }));
   h.update('\n');
   for await (const chunk of handle.stream(signal)) h.update(chunk);
-  return h.digest('hex');
+  return h.hex();
 }

@@ -21,7 +21,7 @@ test('a package name and a path to the same package locate one file', async t =>
   const byName = await locateTarget('@x/store', dir);
   const byPath = await locateTarget('./node_modules/@x/store', dir);
   assert.equal(byName.path, byPath.path);
-  assert.match(byName.path, /src\/index\.ts$/);
+  assert.match(byName.path, /src[\\/]index\.ts$/);
 });
 
 test('a target that is not there is refused by name, without importing anything', async t => {
@@ -67,4 +67,20 @@ test('a storage plugin with no openAt is refused: it has only its one instance',
   const file = await storePlugin(dir, `export const plugin = { storageBackend: { open: async () => { throw new Error('opened'); } } };`);
   await assert.rejects(openTarget({ spec: 'boot-only', url: pathToFileURL(file).href, path: file }, '/x'),
     /"boot-only" cannot open a store at a location of its own/);
+});
+
+test('a target the host locates at a URL that is no file is named by that URL, with nothing of Node asked', async () => {
+  const found = await locateTarget('@matatbread/matbot-browser', undefined, async () => 'blob:https://example.test/1234');
+  assert.deepEqual(found, { spec: '@matatbread/matbot-browser', url: 'blob:https://example.test/1234', path: 'blob:https://example.test/1234' });
+});
+
+test('only the Node lookup imports node: modules statically, so the browser bundle can load the rest', async () => {
+  const src = new URL('../src/', import.meta.url);
+  const { readdir, readFile } = await import('node:fs/promises');
+  for (const f of await readdir(src)) {
+    if (!f.endsWith('.ts') || f === 'target-node.ts') continue;
+    const text = await readFile(new URL(f, src), 'utf8');
+    assert.doesNotMatch(text, /^\s*import\s[^;]*?from\s+['"]node:/m, f);
+    assert.doesNotMatch(text, /^\s*import\s+['"]node:/m, f);
+  }
 });

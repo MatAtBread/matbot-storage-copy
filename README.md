@@ -42,7 +42,18 @@ plugins:
   - '@matatbread/matbot-storage-copy'
 ```
 
-Node only.
+On node and in the browser bundle. In the browser, add it by its package directory, which the bundle
+fetches as it fetches any remote plugin:
+
+```
+plugin add https://raw.githubusercontent.com/MatAtBread/matbot-storage-copy/main/
+```
+
+There the storage plugins it copies between are the ones baked into the bundle (`@matatbread/matbot-browser`,
+`@matatbread/matbot-storage-google-drive`), found through its import map, and `location` is always given:
+the browser has no data directory to default to. `@matatbread/matbot-browser` names its stores (`matbot` is
+the one the bundle boots on, any other name one of its own); Google Drive takes a folder, and asks you to
+sign in if it has no fresh token.
 
 ## The `storage_copy` tool
 
@@ -69,8 +80,9 @@ Node only.
 
 The target is found by the host's own rules, through `PluginResolver.locate` where the host offers it: in a
 matbot source checkout that includes a plugin under `plugins/` named by its package name, exactly as
-`plugin add` finds it. A host without `locate` gets this plugin's own lookup (the project's
-`node_modules`, or a path). Nothing that would need fetching or installing is found; install it first.
+`plugin add` finds it, and in the browser bundle a plugin baked into it, by its package name. A node host
+without `locate` gets this plugin's own lookup (the project's `node_modules`, or a path). Nothing that would
+need fetching or installing is found; install it first.
 
 It is opened through its exported `plugin.storageBackend.openAt({ location })` (matbot 0.6.1), which opens
 a store of that plugin's kind at `location` and registers nothing. The plugin itself is not loaded, so none
@@ -364,6 +376,14 @@ that displaced it), so nothing it could see said otherwise. The answer was in co
 nowhere, so matbot 0.5.4 added `services.registeredBy(key)`, `displaced` in `plugin list`, and
 `about_matbot`'s `services`. storage-copy reports it and refuses the plugin in use as a target by name. It
 reads `registeredBy` structurally and omits `current` on an older host rather than guessing.
+
+**On node and in the browser, one package** (2026-12-18). Backing a browser's own storage up to Google
+Drive is the browser's job, so the plugin runs there too. Everything but finding a target on disk was already
+runtime-neutral but the hash: node:crypto is Node's, and WebCrypto's digest neither streams a file nor answers
+synchronously. So the SHA-256 is plain TypeScript, incremental like node:crypto's and giving the same digest,
+so ledgers written before still match; and the Node lookup is a module of its own, imported only when a
+target is a file or the host cannot locate one, which a browser never asks for. A static `node:` import
+anywhere else would stop the bundle loading the plugin at all, which a test guards.
 
 **A target is opened by `openAt`, never `open`; `dataDir` became `location`** (2026-12-18, matbot #131).
 `open` is the host's boot hook. It took only a directory, and a backend may mark its module as opened at
