@@ -188,6 +188,12 @@ answer it:
   then reports `switched` with the catch-up's report. The live backend is the plugin's own
   registration, so the switch survives a restart and does not depend on storage-copy staying loaded.
 
+A switch is onto the target's own store, at the data directory: the plugin, once added, opens that, whatever
+`location` a copy went to. So a switch takes no other `location`, and in the browser bundle, which has no
+data directory, there is no switch: copy, then add the plugin set to the same place (Drive's setup asks for
+its folder), and copy once more on the new storage from the old (`restore` from it), since what was written
+between the copy and the add is only in the old.
+
 The switch is refused if anything failed, was left in conflict, or was not moved, so that nothing the
 machine relies on is left behind. Files must be moved for a switch, otherwise the machine would come
 up without its attachments.

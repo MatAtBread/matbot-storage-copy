@@ -307,7 +307,7 @@ deletions (default false): also delete from the side written into what the other
 
 Restore never writes settings (they hold permission answers), and profile-registry only when named. A session with a turn running, this conversation always, is skipped and reported busy: restore it from another conversation. Plugins that read the storage at start reload it once the turn ends.
 
-switch: storage_copy adds the target with the plugin tool itself, which asks the person, and switches only if that is accepted; declined, it is a copy and the machine stays where it is. Never call the plugin tool to add the target yourself, before or after. The swap happens once the current turn has finished, after a final catch-up pass, and only if nothing failed or was left in conflict. A host with no plugin tool has no configuration to keep a switch in, and there it lasts until restart. status reports how it went.`;
+switch: onto the target's own store at the data directory, so it takes no location (and there is none in the browser). storage_copy adds the target with the plugin tool itself, which asks the person, and switches only if that is accepted; declined, it is a copy and the machine stays where it is. Never call the plugin tool to add the target yourself, before or after. The swap happens once the current turn has finished, after a final catch-up pass, and only if nothing failed or was left in conflict. A host with no plugin tool has no configuration to keep a switch in, and there it lasts until restart. status reports how it went.`;
 
 const storageCopyTool: Tool<ToolResultOf<'storage_copy'>> = {
   name: 'storage_copy',
@@ -355,6 +355,12 @@ const storageCopyTool: Tool<ToolResultOf<'storage_copy'>> = {
             if (dryRun) { yield { type: 'error', message: 'A dry run cannot switch.', failure: 'invalid' }; return; }
             if (!files) { yield { type: 'error', message: 'A switch needs files copied too, or the machine would come up without its attachments.', failure: 'invalid' }; return; }
             if (act.ids !== undefined) { yield { type: 'error', message: 'A switch copies everything, so it takes no ids.', failure: 'invalid' }; return; }
+            // A switch adds the plugin, whose setup opens its own store (the data directory, a folder it keeps), not
+            // the one at `location`: the machine would land somewhere other than where the copy went.
+            if (location !== m.dataDir) {
+              yield { type: 'error', message: `A switch adds the target plugin, which then opens its own store${m.dataDir !== undefined ? ` (at ${m.dataDir})` : ''}, not one at "${location}", so it takes no location. Copy to the location without switch.`, failure: 'invalid' };
+              return;
+            }
             if (m.isSubAgent()) { yield { type: 'error', message: 'A background job cannot switch storage: only its own process would move.', failure: 'denied' }; return; }
           }
           if (running) { yield { type: 'error', message: 'A copy is already running, or a switch is waiting for the machine to go quiet. See status.', failure: 'unavailable' }; return; }

@@ -260,4 +260,8 @@ test('copy and reconcile take ids through the tool; a switch refuses them', asyn
 
   const switched = await call(h, { action: 'copy', target: 'backup', ids: ['n1'], switch: true });
   assert.match(String(switched.error), /takes no ids/);
+
+  // The added plugin opens its own store, not the one copied into, so a switch is to the data directory only.
+  const elsewhere = await call(h, { action: 'copy', target: 'backup', location: '/elsewhere', switch: true });
+  assert.match(String(elsewhere.error), /takes no location/);
 });
