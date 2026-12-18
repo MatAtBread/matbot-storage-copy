@@ -6,12 +6,13 @@ import type { MatbotPluginSpec, StorageBackend } from '@matatbread/matbot-plugin
 
 // The target is named the way `plugins:` names a storage plugin — a package name, or a path to one — and
 // is usually NOT loaded: a loaded storage plugin is the backend in use. So it is imported here, from the
-// project the host resolves packages from, and opened through the same `storageBackend.open(dataDir)` the
-// host's boot pre-scan calls. Nothing is registered and nothing is loaded as a plugin: no setup() runs,
-// so a storage plugin that would register itself when hot-loaded does not get the chance.
+// project the host resolves packages from, and opened through its `storageBackend.openAt({ location })`,
+// which registers nothing and changes nothing in the module: no setup() runs, so a storage plugin that
+// would register itself when hot-loaded does not get the chance. Never through `open`, the boot hook,
+// which may mark the module as opened at boot (profiles does) and so change what a later load of it does.
 //
-// When the package IS loaded, the import is the module instance already in memory, and `open` makes a
-// second backend over whatever directory it is given — which is why the move probes for that case before
+// When the package IS loaded, the import is the module instance already in memory, and `openAt` makes a
+// second backend over whatever location it is given — which is why the move probes for that case before
 // writing (see `assertDistinct`).
 
 /** Where a target spelled one way or another actually is: the entry module, by its real path. */
@@ -50,16 +51,19 @@ export async function locateTarget(spec: string, projectDir: string | undefined,
   return { spec, url: pathToFileURL(path).href, path };
 }
 
-export async function openTarget(target: LocatedTarget, dataDir: string): Promise<StorageBackend> {
+export async function openTarget(target: LocatedTarget, location: string): Promise<StorageBackend> {
   let mod: { plugin?: MatbotPluginSpec; default?: MatbotPluginSpec };
   try {
     mod = await import(target.url) as typeof mod;
   } catch (e) {
     throw new Error(`Could not import "${target.spec}" (${target.path}): ${e instanceof Error ? e.message : String(e)}`);
   }
-  const open = (mod.plugin ?? mod.default)?.storageBackend?.open;
-  if (open === undefined) throw new Error(`"${target.spec}" is not a storage plugin: it exports no plugin with a storageBackend.`);
-  return open(dataDir);
+  const storage = (mod.plugin ?? mod.default)?.storageBackend;
+  if (storage === undefined) throw new Error(`"${target.spec}" is not a storage plugin: it exports no plugin with a storageBackend.`);
+  if (storage.openAt === undefined) {
+    throw new Error(`"${target.spec}" cannot open a store at a location of its own (it has no storageBackend.openAt), only its one instance, so it cannot be copied to or from.`);
+  }
+  return storage.openAt({ location });
 }
 
 const isPath = (spec: string): boolean => spec.startsWith('.') || isAbsolute(spec);

@@ -15,15 +15,15 @@ declare module '@matatbread/matbot-plugin-api' {
   interface ToolContracts {
     storage_copy:
       | ToolContract<MoveResult, {
-          action: 'copy'; target: string; dataDir?: string; conflicts?: ConflictPolicy;
+          action: 'copy'; target: string; location?: string; conflicts?: ConflictPolicy;
           namespaces?: string[]; ids?: string[]; files?: boolean; deletions?: boolean; dryRun?: boolean; switch?: boolean;
         }>
       | ToolContract<RestoreResult, {
-          action: 'restore'; from: string; dataDir?: string; conflicts?: ConflictPolicy;
+          action: 'restore'; from: string; location?: string; conflicts?: ConflictPolicy;
           namespaces?: string[]; ids?: string[]; files?: boolean; deletions?: boolean; dryRun?: boolean;
         }>
       | ToolContract<ReconcileResult, {
-          action: 'reconcile'; with: string; dataDir?: string; namespaces?: string[]; ids?: string[]; files?: boolean;
+          action: 'reconcile'; with: string; location?: string; namespaces?: string[]; ids?: string[]; files?: boolean;
         }>
       | ToolContract<{ running: boolean; current?: Current; last?: MoveResult | RestoreResult }, { action: 'status' }>;
   }
@@ -62,14 +62,14 @@ export type Current = { plugin: string; specifier: string } | 'host';
 
 export interface ReconcileResult extends ReconcileReport {
   with:      string;
-  dataDir:   string;
+  location:  string;
   principal: string;
   current?:  Current;
 }
 
 export interface MoveResult extends MoveReport {
   target:    string;
-  dataDir:   string;
+  location:  string;
   /** Who ran the move: what was copied is what the backend showed this principal. */
   principal: string;
   current?:  Current;
@@ -78,7 +78,7 @@ export interface MoveResult extends MoveReport {
 
 export interface RestoreResult extends MoveReport {
   from:      string;
-  dataDir:   string;
+  location:  string;
   /** Who ran the restore: what was written is what the backend in use shows this principal. */
   principal: string;
   current?:  Current;
@@ -90,9 +90,9 @@ export interface RestoreResult extends MoveReport {
 }
 
 type StorageCopyAction =
-  | { action: 'copy'; target: string; dataDir?: string; conflicts?: ConflictPolicy; namespaces?: string[]; ids?: string[]; files?: boolean; deletions?: boolean; dryRun?: boolean; switch?: boolean }
-  | { action: 'restore'; from: string; dataDir?: string; conflicts?: ConflictPolicy; namespaces?: string[]; ids?: string[]; files?: boolean; deletions?: boolean; dryRun?: boolean }
-  | { action: 'reconcile'; with: string; dataDir?: string; namespaces?: string[]; ids?: string[]; files?: boolean }
+  | { action: 'copy'; target: string; location?: string; conflicts?: ConflictPolicy; namespaces?: string[]; ids?: string[]; files?: boolean; deletions?: boolean; dryRun?: boolean; switch?: boolean }
+  | { action: 'restore'; from: string; location?: string; conflicts?: ConflictPolicy; namespaces?: string[]; ids?: string[]; files?: boolean; deletions?: boolean; dryRun?: boolean }
+  | { action: 'reconcile'; with: string; location?: string; namespaces?: string[]; ids?: string[]; files?: boolean }
   | { action: 'status' };
 
 let machine: MatbotMachine | undefined;
@@ -238,17 +238,18 @@ function currentOf(m: MatbotMachine): Current | undefined {
 }
 
 /**
- * Why `located` over `dataDir` is the storage in use, said before anything is opened; undefined if it is
- * not, or the host cannot say. The same plugin over another directory is another backend, and the probe
- * `move` writes catches two names for one medium that this cannot see.
+ * Why `located` at `location` is the storage in use, said before anything is opened; undefined if it is
+ * not, or the host cannot say. The same plugin at another location is another backend. A location is the
+ * backend's to interpret, so this compares it with the data directory only as written; the probe `move`
+ * writes catches two names for one medium that this cannot see.
  */
-async function inUse(m: MatbotMachine, located: LocatedTarget, dataDir: string, current: Current | undefined,
+async function inUse(m: MatbotMachine, located: LocatedTarget, location: string, current: Current | undefined,
                      hostLocate: HostLocate | undefined): Promise<string | undefined> {
-  if (current === undefined || current === 'host' || dataDir !== m.dataDir) return undefined;
+  if (current === undefined || current === 'host' || location !== m.dataDir) return undefined;
   let path: string | undefined;
   try { path = (await locateTarget(current.specifier, m.projectDir, hostLocate)).path; } catch { return undefined; }
   return path === located.path
-    ? `"${located.spec}" is the storage in use (${current.plugin}, over ${dataDir}). Name another storage plugin, or another dataDir.`
+    ? `"${located.spec}" is the storage in use (${current.plugin}, at ${location}). Name another storage plugin, or another location.`
     : undefined;
 }
 
@@ -296,7 +297,7 @@ Choose by what the person wants:
 - Preview any one of these: dryRun: true.
 - Which storage is in use: action status (current names its plugin; 'host' is the machine's own). Every result reports it too. Never judge it by which files look recently written; and copy, restore and reconcile refuse the storage in use by name.
 
-target (copy) / from (restore) / with (reconcile): the other storage plugin, as named under plugins: (a package name such as @matatbread/matbot-storage-sqlite, or a path). It need not be loaded, and usually is not. dataDir: where it keeps its data; defaults to this installation's. namespaces: only these namespaces.
+target (copy) / from (restore) / with (reconcile): the other storage plugin, as named under plugins: (a package name such as @matatbread/matbot-storage-sqlite, or a path). It need not be loaded, and usually is not. location: where that plugin's store is, in the plugin's own terms (a directory for the filesystem and SQLite plugins, or a .db file for SQLite; a folder for Google Drive); defaults to this installation's data directory. A plugin that cannot open a store at a location of its own is refused. namespaces: only these namespaces.
 
 Items are compared by content hash; one already matching is never rewritten. Where the two sides differ, conflicts decides ("from" is the side read, "into" the side written):
 - latest (copy's default): the side that changed since the two last agreed wins, whichever direction that copy went; where both did, the newer updatedAt; otherwise left alone and reported as a conflict.
@@ -320,7 +321,7 @@ const storageCopyTool: Tool<ToolResultOf<'storage_copy'>> = {
       from:       { type: 'string', description: 'restore: the storage plugin holding the backup: a package name or a path.' },
       with:       { type: 'string', description: 'reconcile: the storage plugin to compare with: a package name or a path.' },
       ids:        { type: 'array', items: { type: 'string' }, description: 'Only these item ids, documents and files. restore: e.g. one session to bring back. copy: e.g. one item to settle in this side\'s favour. reconcile: also return both sides\' documents.' },
-      dataDir:    { type: 'string', description: 'The directory the target keeps its data in. Defaults to this installation\'s data directory.' },
+      location:   { type: 'string', description: 'Where the other storage plugin\'s store is, as that plugin understands it: a directory (filesystem, SQLite), a .db file (SQLite), a folder (Google Drive). Defaults to this installation\'s data directory.' },
       conflicts:  { type: 'string', enum: [...POLICIES], description: 'How to resolve an item whose content differs on the two sides. Default latest for copy, source for restore.' },
       namespaces: { type: 'array', items: { type: 'string' }, description: 'Only these document namespaces. Required when the current backend cannot list its own.' },
       files:      { type: 'boolean', description: 'Copy files as well as documents. Default true; a switch requires it.' },
@@ -346,8 +347,8 @@ const storageCopyTool: Tool<ToolResultOf<'storage_copy'>> = {
         case 'copy': {
           const conflicts = act.conflicts ?? 'latest';
           if (!POLICIES.includes(conflicts)) { yield { type: 'error', message: `conflicts must be one of ${POLICIES.join(', ')}.`, failure: 'invalid' }; return; }
-          const dataDir = act.dataDir ?? m.dataDir;
-          if (dataDir === undefined) { yield { type: 'error', message: 'This host names no data directory, so pass dataDir for the target.', failure: 'invalid' }; return; }
+          const location = act.location ?? m.dataDir;
+          if (location === undefined) { yield { type: 'error', message: 'This host names no data directory, so pass location for the target.', failure: 'invalid' }; return; }
           const files = act.files ?? true;
           const dryRun = act.dryRun === true;
           if (act.switch === true) {
@@ -366,7 +367,7 @@ const storageCopyTool: Tool<ToolResultOf<'storage_copy'>> = {
           try { located = await locateTarget(act.target, m.projectDir, hostLocate?.bind(m.resolver)); }
           catch (e) { yield { type: 'error', message: e instanceof Error ? e.message : String(e), failure: 'invalid' }; return; }
           const current = currentOf(m);
-          const clash = await inUse(m, located, dataDir, current, hostLocate?.bind(m.resolver));
+          const clash = await inUse(m, located, location, current, hostLocate?.bind(m.resolver));
           if (clash !== undefined) { yield { type: 'error', message: clash, failure: 'invalid' }; return; }
 
           // Keyed by the file that would run, so every spelling of one package is one question and one
@@ -380,7 +381,7 @@ const storageCopyTool: Tool<ToolResultOf<'storage_copy'>> = {
             subject:  located.path,
             label:    (dryRun ? `Compare ${scope} with the storage plugin ${named}` :
                        `Copy ${scope} into the storage plugin ${named}`) +
-                      ` (data in ${dataDir})?` +
+                      ` (at ${location})?` +
                       (deleting ? ' What has been deleted here since the two last agreed is deleted there too.' : '') +
                       ` Its package is loaded to do it, with matbot's full access.` +
                       (act.switch !== true ? '' : m.tools.resolve('plugin') !== undefined ? ' Switching onto it is asked next, as adding the plugin.'
@@ -396,10 +397,10 @@ const storageCopyTool: Tool<ToolResultOf<'storage_copy'>> = {
             // Pinned before anything awaits, so the whole move reads one backend.
             const pinned = pin(source);
             const principal: Principal = currentPrincipal();
-            target = await openTarget(located, dataDir);
+            target = await openTarget(located, location);
             const opts = { conflicts, dryRun, files, deletions: act.deletions === true, namespaces: act.namespaces, ids: act.ids, signal: ctx.signal };
             const report = yield* drain(pinned, target, opts);
-            const result: MoveResult = { ...report, target: act.target, dataDir, principal: principal.id, ...(current !== undefined ? { current } : {}) };
+            const result: MoveResult = { ...report, target: act.target, location, principal: principal.id, ...(current !== undefined ? { current } : {}) };
             last = result;
 
             if (act.switch === true) {
@@ -464,8 +465,8 @@ const storageCopyTool: Tool<ToolResultOf<'storage_copy'>> = {
         case 'restore': {
           const conflicts = act.conflicts ?? 'source';
           if (!POLICIES.includes(conflicts)) { yield { type: 'error', message: `conflicts must be one of ${POLICIES.join(', ')}.`, failure: 'invalid' }; return; }
-          const dataDir = act.dataDir ?? m.dataDir;
-          if (dataDir === undefined) { yield { type: 'error', message: 'This host names no data directory, so pass dataDir for the backup.', failure: 'invalid' }; return; }
+          const location = act.location ?? m.dataDir;
+          if (location === undefined) { yield { type: 'error', message: 'This host names no data directory, so pass location for the backup.', failure: 'invalid' }; return; }
           // A job's process has its own runner and none of its parent's turns, and what it would announce reaches
           // only itself, so the parent would go on serving what it cached.
           if (m.isSubAgent()) { yield { type: 'error', message: 'A background job cannot restore: the machine it reports to would not see it.', failure: 'denied' }; return; }
@@ -479,7 +480,7 @@ const storageCopyTool: Tool<ToolResultOf<'storage_copy'>> = {
           try { located = await locateTarget(act.from, m.projectDir, hostLocate?.bind(m.resolver)); }
           catch (e) { yield { type: 'error', message: e instanceof Error ? e.message : String(e), failure: 'invalid' }; return; }
           const current = currentOf(m);
-          const clash = await inUse(m, located, dataDir, current, hostLocate?.bind(m.resolver));
+          const clash = await inUse(m, located, location, current, hostLocate?.bind(m.resolver));
           if (clash !== undefined) { yield { type: 'error', message: clash, failure: 'invalid' }; return; }
 
           const named = located.spec === located.path ? `**${located.path}**` : `**"${located.spec}"** (${located.path})`;
@@ -490,7 +491,7 @@ const storageCopyTool: Tool<ToolResultOf<'storage_copy'>> = {
             subject:  located.path,
             label:    (dryRun ? `Compare ${scope} with the backup in the storage plugin ${named}` :
                        `Restore ${scope} from the backup in the storage plugin ${named}`) +
-                      ` (data in ${dataDir})?` +
+                      ` (at ${location})?` +
                       (dryRun ? '' : conflicts === 'source' ? ' Where an item differs, the backup\'s copy replaces the one in use.'
                         : conflicts === 'latest' ? ' Where an item differs, the side changed since the last copy wins.' : ' Items in use are never overwritten.') +
                       (deleting ? ' What the backup no longer holds is deleted here too.' : '') +
@@ -503,14 +504,14 @@ const storageCopyTool: Tool<ToolResultOf<'storage_copy'>> = {
           let backup: StorageBackend | undefined;
           try {
             const principal: Principal = currentPrincipal();
-            backup = await openTarget(located, dataDir);
+            backup = await openTarget(located, location);
             const report = yield* drain(backup, live(m, backend), {
               conflicts, dryRun, files: act.files ?? true, deletions: act.deletions === true,
               namespaces: act.namespaces, ids: act.ids, signal: ctx.signal,
               serialise: sessionsByRunner(m), skip: notRestored,
             });
             const result: RestoreResult = {
-              ...report, from: act.from, dataDir, principal: principal.id, ...(current !== undefined ? { current } : {}), reload: reloadAfter(m, report),
+              ...report, from: act.from, location, principal: principal.id, ...(current !== undefined ? { current } : {}), reload: reloadAfter(m, report),
             };
             last = result;
             yield { type: 'result', value: result };
@@ -528,8 +529,8 @@ const storageCopyTool: Tool<ToolResultOf<'storage_copy'>> = {
         }
 
         case 'reconcile': {
-          const dataDir = act.dataDir ?? m.dataDir;
-          if (dataDir === undefined) { yield { type: 'error', message: 'This host names no data directory, so pass dataDir for the other backend.', failure: 'invalid' }; return; }
+          const location = act.location ?? m.dataDir;
+          if (location === undefined) { yield { type: 'error', message: 'This host names no data directory, so pass location for the other backend.', failure: 'invalid' }; return; }
           const backend = m.StorageBackend;
           if (backend === undefined) { yield { type: 'error', message: 'There is no storage backend in use to compare.', failure: 'unavailable' }; return; }
 
@@ -538,7 +539,7 @@ const storageCopyTool: Tool<ToolResultOf<'storage_copy'>> = {
           try { located = await locateTarget(act.with, m.projectDir, hostLocate?.bind(m.resolver)); }
           catch (e) { yield { type: 'error', message: e instanceof Error ? e.message : String(e), failure: 'invalid' }; return; }
           const current = currentOf(m);
-          const clash = await inUse(m, located, dataDir, current, hostLocate?.bind(m.resolver));
+          const clash = await inUse(m, located, location, current, hostLocate?.bind(m.resolver));
           if (clash !== undefined) { yield { type: 'error', message: clash, failure: 'invalid' }; return; }
 
           const named = located.spec === located.path ? `**${located.path}**` : `**"${located.spec}"** (${located.path})`;
@@ -547,7 +548,7 @@ const storageCopyTool: Tool<ToolResultOf<'storage_copy'>> = {
           const decision = await ctx.gate({
             gate:     'reconcile',
             subject:  located.path,
-            label:    `Compare ${scopeOf(act.ids, act.namespaces)} with the storage plugin ${named} (data in ${dataDir}), both ways` +
+            label:    `Compare ${scopeOf(act.ids, act.namespaces)} with the storage plugin ${named} (at ${location}), both ways` +
                       (act.ids !== undefined ? ', and show both sides\' copies' : '') + `? Nothing is ` +
                       `written to either. Its package is loaded to do it, with matbot's full access.`,
             fallback: false,
@@ -558,10 +559,10 @@ const storageCopyTool: Tool<ToolResultOf<'storage_copy'>> = {
           try {
             const principal: Principal = currentPrincipal();
             const here = pin(backend);
-            other = await openTarget(located, dataDir);
+            other = await openTarget(located, location);
             yield { type: 'progress', pct: 0, message: `Comparing with ${act.with}.` };
             const report = await reconcile(here, other, { namespaces: act.namespaces, ids: act.ids, files: act.files ?? true, signal: ctx.signal });
-            yield { type: 'result', value: { ...report, with: act.with, dataDir, principal: principal.id, ...(current !== undefined ? { current } : {}) } };
+            yield { type: 'result', value: { ...report, with: act.with, location, principal: principal.id, ...(current !== undefined ? { current } : {}) } };
           } catch (e) {
             yield { type: 'error', message: e instanceof Error ? e.message : String(e) };
           } finally {

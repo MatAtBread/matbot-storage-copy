@@ -58,7 +58,7 @@ Node only.
 | Parameter | Default | Meaning |
 |---|---|---|
 | `target` | — | The storage plugin, named as `plugins:` would name it: a package name (`@matatbread/matbot-storage-sqlite`) or a path to one |
-| `dataDir` | the installation's | Where the target keeps its data |
+| `location` | the installation's data directory | Where the target's store is, as that plugin understands it: a directory (filesystem, SQLite), a `.db` file (SQLite), a folder (Google Drive) |
 | `conflicts` | `latest` | How an item that differs on the two sides is resolved (below) |
 | `namespaces` | all | Only these namespaces. Required if the current backend cannot list its own |
 | `ids` | all | Only these item ids, documents and files alike. Deletions are limited to them too. Not with `switch` |
@@ -72,17 +72,20 @@ matbot source checkout that includes a plugin under `plugins/` named by its pack
 `plugin add` finds it. A host without `locate` gets this plugin's own lookup (the project's
 `node_modules`, or a path). Nothing that would need fetching or installing is found; install it first.
 
-It is opened the same way the host opens a storage plugin at boot: its exported
-`plugin.storageBackend.open(dataDir)`. The plugin itself is not loaded, so none of its `setup()`
-runs. Opening it runs that package's code with matbot's full access, so every `copy`, `restore` and `reconcile` passes through
+It is opened through its exported `plugin.storageBackend.openAt({ location })` (matbot 0.6.1), which opens
+a store of that plugin's kind at `location` and registers nothing. The plugin itself is not loaded, so none
+of its `setup()` runs. A storage plugin without `openAt` has only its one instance and is refused: it is
+never opened through `open`, the host's boot hook, which may mark the module as opened at boot and change
+what a later `plugin add` of it does. Opening it runs that package's code with matbot's full access, so every `copy`, `restore` and `reconcile` passes through
 the permission gate (`storage_copy.copy`; `storage_copy.copy-deleting` with `deletions`; `storage_copy.switch` when switching;
 `storage_copy.reconcile`), keyed by the target.
 
 **The storage in use is refused by name.** `current`, which every result carries, is the plugin the machine
 reports as holding `StorageBackend` (`services.registeredBy`, matbot 0.5.4): its package name and the
-specifier it was loaded by. Where `target`, `from` or `with` locates to that plugin and `dataDir` is the
-installation's, the call is refused before anything is asked or opened. The same plugin over another
-`dataDir` is another backend. A copy's probes catch two names for one medium that this cannot see.
+specifier it was loaded by. Where `target`, `from` or `with` locates to that plugin and `location` is the
+installation's data directory, the call is refused before anything is asked or opened. The same plugin at
+another `location` is another backend. A location is the plugin's to interpret, so this compares it only as
+written: SQLite at `<data directory>/matbot.db` is the store in use under another name, which the probe catches. A copy's probes catch two names for one medium that this cannot see.
 
 ## Idempotent, and by content
 
@@ -251,7 +254,7 @@ refused: neither its session writes nor that reload would reach the machine it r
 
 Each list carries the count and up to 20 items, each with its `updatedAt` on either side (files have
 none). `toLevel` puts the two `latest` lines in a sentence each. Parameters: `with` (named as `target` is),
-`dataDir`, `namespaces`, `ids`, `files`.
+`location`, `namespaces`, `ids`, `files`.
 
 With `ids`, only those items are read (by `get`, not by scanning a namespace), and the report is about them
 alone. Each namespace holding any of them carries `documents`, one entry per id:
@@ -361,6 +364,14 @@ that displaced it), so nothing it could see said otherwise. The answer was in co
 nowhere, so matbot 0.5.4 added `services.registeredBy(key)`, `displaced` in `plugin list`, and
 `about_matbot`'s `services`. storage-copy reports it and refuses the plugin in use as a target by name. It
 reads `registeredBy` structurally and omits `current` on an older host rather than guessing.
+
+**A target is opened by `openAt`, never `open`; `dataDir` became `location`** (2026-12-18, matbot #131).
+`open` is the host's boot hook. It took only a directory, and a backend may mark its module as opened at
+boot there: storage-profiles did, so a copy into profiles made a later `plugin add` of it skip installing
+itself and a switch onto it never land. `openAt({ location })` is the contract for a second store: it
+changes nothing in the module, and its absence says the plugin has only its one instance, so the target is
+refused rather than opened the boot way. `location` is the plugin's to interpret (a SQLite file, a Drive
+folder), which a directory could not say.
 
 **`reconcile` is a report, not a third policy** (2026-12-06). It classifies each item by the same three
 hashes `decide` uses, and counts what `copy` and `restore` would do under `latest` by calling `decide`

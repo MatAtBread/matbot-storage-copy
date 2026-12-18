@@ -212,7 +212,7 @@ test('status, and every result, name the storage plugin in use', async () => {
   // The fixture resolver locates every name to one place, so name the in-use one over another directory.
   const other = harness({ current });
   await seedBackup(other);
-  const { result } = await call(other, { action: 'restore', from: 'backup', dataDir: '/elsewhere', dryRun: true });
+  const { result } = await call(other, { action: 'restore', from: 'backup', location: '/elsewhere', dryRun: true });
   assert.deepEqual(result?.current, current);
 });
 
