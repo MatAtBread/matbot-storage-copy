@@ -16,7 +16,7 @@ type Doc = { id: string; version: string };
  */
 export interface Source {
   createStore<T extends Doc>(namespace: string): Store<T>;
-  readonly fileStore: ImplementationOf<'MediaStore'>;
+  readonly fileStore: ImplementationOf<'FileStore'>;
   namespaces?: (() => Promise<string[]>) | undefined;
 }
 
@@ -149,7 +149,7 @@ export async function assertDistinct(source: Source, target: Source): Promise<vo
  * session's attachment is a `file-ref` naming the file by id, so a file that arrives under a new id
  * leaves every message that attached it pointing at nothing.
  */
-export async function keepsFileIds(files: ImplementationOf<'MediaStore'>): Promise<IdKeeping | undefined> {
+export async function keepsFileIds(files: ImplementationOf<'FileStore'>): Promise<IdKeeping | undefined> {
   const probe = `.matbot-storage-copy-probe-${crypto.randomUUID()}`;
   if (await probes(files, `${probe}-name`, `${probe}-id`)) return 'id';
   // A store from before `put` took an id ignores it, and keeps the name as the id if it keeps anything.
@@ -160,7 +160,7 @@ export async function keepsFileIds(files: ImplementationOf<'MediaStore'>): Promi
 /** How the target is told a file's id: as `put`'s `id` option, or, by a store that predates it, as the name. */
 export type IdKeeping = 'id' | 'name';
 
-async function probes(files: ImplementationOf<'MediaStore'>, name: string, id: string | undefined): Promise<boolean> {
+async function probes(files: ImplementationOf<'FileStore'>, name: string, id: string | undefined): Promise<boolean> {
   // `id` is newer than the plugin-api this is typed against; a store that predates it ignores it.
   const opts = (id !== undefined ? { id } : {}) as Parameters<FileStore['put']>[3];
   const handle = await files.put(name, 'application/octet-stream', (async function* () { yield new Uint8Array([0]); })(), opts);
@@ -334,7 +334,7 @@ async function* byIds<T extends Doc>(store: Store<T>, ids: readonly string[]): A
   }
 }
 
-async function* filesByIds(files: ImplementationOf<'MediaStore'>, ids: readonly string[]): AsyncIterable<FileHandle> {
+async function* filesByIds(files: ImplementationOf<'FileStore'>, ids: readonly string[]): AsyncIterable<FileHandle> {
   for (const id of ids) {
     const file = await files.get(id);
     if (file !== null) yield file;
@@ -389,7 +389,7 @@ async function moveFiles(source: Source, target: Source, ledgers: Ledgers, opts:
   return r;
 }
 
-async function copyFile(to: ImplementationOf<'MediaStore'>, file: FileHandle, keeping: IdKeeping, signal: AbortSignal | undefined): Promise<void> {
+async function copyFile(to: ImplementationOf<'FileStore'>, file: FileHandle, keeping: IdKeeping, signal: AbortSignal | undefined): Promise<void> {
   const meta = {
     ...(file.sessionId !== undefined ? { sessionId: file.sessionId } : {}),
     ...(file.messageId !== undefined ? { messageId: file.messageId } : {}),

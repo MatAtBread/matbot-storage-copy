@@ -211,7 +211,7 @@ function metaOf(f: FileHandle): FileMeta {
   return meta;
 }
 
-async function filesById(files: ImplementationOf<'MediaStore'>, ids: readonly string[], shown: Map<string, FileMeta>, signal: AbortSignal | undefined): Promise<Map<string, Seen>> {
+async function filesById(files: ImplementationOf<'FileStore'>, ids: readonly string[], shown: Map<string, FileMeta>, signal: AbortSignal | undefined): Promise<Map<string, Seen>> {
   const out = new Map<string, Seen>();
   for (const id of ids) {
     if (signal?.aborted === true) break;
@@ -223,7 +223,7 @@ async function filesById(files: ImplementationOf<'MediaStore'>, ids: readonly st
   return out;
 }
 
-async function filesOf(files: ImplementationOf<'MediaStore'>, signal: AbortSignal | undefined): Promise<Map<string, Seen>> {
+async function filesOf(files: ImplementationOf<'FileStore'>, signal: AbortSignal | undefined): Promise<Map<string, Seen>> {
   const out = new Map<string, Seen>();
   for await (const f of files.list()) {
     if (signal?.aborted === true) break;

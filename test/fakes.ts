@@ -30,7 +30,7 @@ interface Stored { meta: Omit<FileHandle, 'stream'>; bytes: Uint8Array }
 
 export type Keeps = 'id' | 'name' | 'none';
 
-export class MapFileStore implements ImplementationOf<'MediaStore'> {
+export class MapFileStore implements ImplementationOf<'FileStore'> {
   readonly files = new Map<string, Stored>();
   writes = 0;
   // 'id': honours put's `id`, as every matbot store now does. 'name': the name is the id and
