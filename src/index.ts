@@ -27,8 +27,6 @@ declare module '@matatbread/matbot-plugin-api' {
         }>
       | ToolContract<{ running: boolean; current?: Current; last?: MoveResult | RestoreResult }, { action: 'status' }>;
   }
-  // Full gate ids (<tool>.<gate>), each with the plugin location it acts on as its subject's parts, as
-  // matbot 0.6.2 asks them: ctx.gate takes the whole id, never a suffix, and a subject is parts.
   interface PermissionGates {
     /** Copy everything of the storage in use into the target plugin's store at the subject's path. */
     'storage_copy.copy':             { path: string };
