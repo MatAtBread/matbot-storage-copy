@@ -156,7 +156,7 @@ test('restore: the backup wins by default, settings are never written, and the h
   assert.deepEqual(h.writes.sort(), ['s1', 's2'], 'sessions are written through the runner');
   assert.equal(result?.reload, 'reloaded');
   assert.deepEqual(h.invalidated, ['StorageBackend']);
-  assert.equal(h.asked[0]?.gate, 'restore');
+  assert.equal(h.asked[0]?.gate, 'storage_copy.restore');
   assert.equal(held.backend.closed, true, 'the backup is closed');
 });
 
@@ -178,7 +178,7 @@ test('restore: deletions is its own gate, and off by default', async () => {
   assert.equal(h.live.store('notes').docs.has('n1'), true);
   assert.equal(ns(plain.result!, 'notes').goneFromSource, 1);
   const deleting = await call(h, { action: 'restore', from: 'backup', deletions: true });
-  assert.equal(h.asked[1]?.gate, 'restore-deleting');
+  assert.equal(h.asked[1]?.gate, 'storage_copy.restore-deleting');
   assert.equal(ns(deleting.result!, 'notes').deleted, 1);
   assert.equal(h.live.store('notes').docs.has('n1'), false);
 });
@@ -233,7 +233,7 @@ test('reconcile is gated, writes nothing to either side, and closes the other ba
   const before = h.live.writes() + held.backend.writes();
   const out = await call(h, { action: 'reconcile', with: 'backup' }) as unknown as { result?: import('../src/index.ts').ReconcileResult; error?: string };
   assert.equal(out.error, undefined);
-  assert.equal(h.asked[0]?.gate, 'reconcile');
+  assert.equal(h.asked[0]?.gate, 'storage_copy.reconcile');
   assert.equal(h.live.writes() + held.backend.writes(), before);
   const sessions = out.result!.namespaces.find(n => n.namespace === 'sessions')!;
   assert.equal(sessions.here.changed.count, 2, 'both sessions changed here since the backup');
@@ -255,7 +255,7 @@ test('copy and reconcile take ids through the tool; a switch refuses them', asyn
   const compared = await call(h, { action: 'reconcile', with: 'backup', ids: ['s1'], files: false });
   const s = (compared.result as unknown as ReconcileResult).namespaces.find(n => n.namespace === 'sessions')!;
   assert.deepEqual(s.documents!.s1!.differs, ['title']);
-  assert.equal(h.asked.at(-1)?.gate, 'reconcile');
+  assert.equal(h.asked.at(-1)?.gate, 'storage_copy.reconcile');
   assert.match(String(h.asked.at(-1)?.label), /show both sides' copies/);
 
   const switched = await call(h, { action: 'copy', target: 'backup', ids: ['n1'], switch: true });

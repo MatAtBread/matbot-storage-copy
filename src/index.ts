@@ -27,6 +27,22 @@ declare module '@matatbread/matbot-plugin-api' {
         }>
       | ToolContract<{ running: boolean; current?: Current; last?: MoveResult | RestoreResult }, { action: 'status' }>;
   }
+  // Full gate ids (<tool>.<gate>), each with the plugin location it acts on as its subject's parts, as
+  // matbot 0.6.2 asks them: ctx.gate takes the whole id, never a suffix, and a subject is parts.
+  interface PermissionGates {
+    /** Copy everything of the storage in use into the target plugin's store at the subject's path. */
+    'storage_copy.copy':             { path: string };
+    /** A copy that also deletes from the target what was deleted here. */
+    'storage_copy.copy-deleting':    { path: string };
+    /** Copy, then switch the machine onto the target. */
+    'storage_copy.switch':           { path: string };
+    /** Restore from the backup in the target plugin's store at the subject's path. */
+    'storage_copy.restore':          { path: string };
+    /** A restore that also deletes here what the backup no longer holds. */
+    'storage_copy.restore-deleting': { path: string };
+    /** Compare the storage in use with the target plugin's store at the subject's path, both ways. */
+    'storage_copy.reconcile':        { path: string };
+  }
 }
 
 /**
@@ -383,8 +399,8 @@ const storageCopyTool: Tool<ToolResultOf<'storage_copy'>> = {
           const deleting = act.deletions === true && !dryRun;
           const scope = scopeOf(act.ids, act.namespaces);
           const decision = await ctx.gate({
-            gate:     act.switch === true ? 'switch' : deleting ? 'copy-deleting' : 'copy',
-            subject:  located.path,
+            gate:     act.switch === true ? 'storage_copy.switch' : deleting ? 'storage_copy.copy-deleting' : 'storage_copy.copy',
+            subject:  { path: located.path },
             label:    (dryRun ? `Compare ${scope} with the storage plugin ${named}` :
                        `Copy ${scope} into the storage plugin ${named}`) +
                       ` (at ${location})?` +
@@ -493,8 +509,8 @@ const storageCopyTool: Tool<ToolResultOf<'storage_copy'>> = {
           const deleting = act.deletions === true && !dryRun;
           const scope = scopeOf(act.ids, act.namespaces);
           const decision = await ctx.gate({
-            gate:     deleting ? 'restore-deleting' : 'restore',
-            subject:  located.path,
+            gate:     deleting ? 'storage_copy.restore-deleting' : 'storage_copy.restore',
+            subject:  { path: located.path },
             label:    (dryRun ? `Compare ${scope} with the backup in the storage plugin ${named}` :
                        `Restore ${scope} from the backup in the storage plugin ${named}`) +
                       ` (at ${location})?` +
@@ -552,8 +568,8 @@ const storageCopyTool: Tool<ToolResultOf<'storage_copy'>> = {
           // Writes nothing, but opening the backend runs its package, which is what is asked. Returning the
           // documents named is the same act: they are this person's data, the half in use readable anyway.
           const decision = await ctx.gate({
-            gate:     'reconcile',
-            subject:  located.path,
+            gate:     'storage_copy.reconcile',
+            subject:  { path: located.path },
             label:    `Compare ${scopeOf(act.ids, act.namespaces)} with the storage plugin ${named} (at ${location}), both ways` +
                       (act.ids !== undefined ? ', and show both sides\' copies' : '') + `? Nothing is ` +
                       `written to either. Its package is loaded to do it, with matbot's full access.`,
