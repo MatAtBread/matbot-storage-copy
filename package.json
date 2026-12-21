@@ -4,7 +4,7 @@
     "node",
     "browser"
   ],
-  "version": "0.6.1",
+  "version": "1.0.0",
   "engines": {
     "node": ">=24.0.0"
   },
@@ -38,10 +38,10 @@
     "access": "public"
   },
   "peerDependencies": {
-    "@matatbread/matbot-plugin-api": "^0.6.2"
+    "@matatbread/matbot-plugin-api": "^1.0.0"
   },
   "devDependencies": {
-    "@matatbread/matbot-plugin-api": "^0.6.2",
+    "@matatbread/matbot-plugin-api": "^1.0.0",
     "@types/node": "^24.0.0",
     "typescript": "6.0.3"
   }

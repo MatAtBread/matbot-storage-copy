@@ -1,4 +1,4 @@
-import { PLUGIN_API_VERSION, currentPrincipal, invokeTool, onContextQuiesce, refusalMessage, runAs, toolResult } from '@matatbread/matbot-plugin-api';
+import { PLUGIN_API_VERSION, currentPrincipal, invokeTool, refusalMessage, runAs, toolResult } from '@matatbread/matbot-plugin-api';
 import type {
   MatbotMachine, MatbotPluginSpec, Principal, StorageBackend, Store, Tool, ToolContext, ToolContract, ToolEvent, ToolResultOf,
 } from '@matatbread/matbot-plugin-api';
@@ -196,7 +196,7 @@ async function catchUpForPlugin(m: MatbotMachine, source: Source, target: Storag
   await closeQuietly(target);
   // Registered while this edge is settling, so it runs at the sweep that follows, after the swap: the
   // place to see whether one happened. A plugin that was already configured stages nothing.
-  onContextQuiesce(un => {
+  m.onContextQuiesce(un => {
     un();
     try {
       if (m.StorageBackend?.fileStore === source.fileStore) {
@@ -433,7 +433,7 @@ const storageCopyTool: Tool<ToolResultOf<'storage_copy'>> = {
                 // As the caller, so the catch-up sees what the move saw: what a backend shows may depend on
                 // the identity in force, and the edge runs under whoever's release reached it.
                 const atEdge = (work: () => Promise<void>): void => {
-                  const cancel = onContextQuiesce(un => { un(); return runAs(principal, work); });
+                  const cancel = m.onContextQuiesce(un => { un(); return runAs(principal, work); });
                   pendingSwitch = { cancel, target: t };
                   handedOver = true;
                 };

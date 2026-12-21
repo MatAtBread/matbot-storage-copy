@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { MatbotMachine, PermissionRequest, SessionRunner, ToolContext, ToolEvent } from '@matatbread/matbot-plugin-api';
-import { createConstantPrincipalCarrier, installPrincipalCarrier } from '@matatbread/matbot-plugin-api/host';
+import { createConstantPrincipalCarrier, installPrincipalCarrier } from '@matatbread/matbot-plugin-api';
 import { move, pin, type MoveOptions, type MoveReport } from '../src/move.ts';
 import { plugin, type ReconcileResult, type RestoreResult } from '../src/index.ts';
 import { held } from './fixtures/backup-plugin.ts';

@@ -1,13 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { locateTarget, openTarget } from '../src/target.ts';
 
 async function project(): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), 'storage-copy-target-'));
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'storage-copy-target-')));   // macOS: /var → /private/var
   const pkg = join(dir, 'node_modules', '@x', 'store');
   await mkdir(join(pkg, 'src'), { recursive: true });
   await writeFile(join(pkg, 'package.json'), JSON.stringify({ name: '@x/store', type: 'module', exports: { '.': { import: './src/index.ts' } } }));

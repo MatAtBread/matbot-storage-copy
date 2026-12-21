@@ -1,5 +1,5 @@
 import type {
-  CASResult, FileFilter, FileHandle, FileStore, ImplementationOf, MimeType, QueryResult, StorageBackend, Store, StoreQuery,
+  CASResult, FileHandle, FileStore, ImplementationOf, MimeType, QueryResult, StorageBackend, Store, StoreQuery,
 } from '@matatbread/matbot-plugin-api';
 
 type Doc = { id: string; version: string };
@@ -66,7 +66,7 @@ export class MapFileStore implements ImplementationOf<'FileStore'> {
     return null;
   }
   async delete(id: string): Promise<void> { this.files.delete(id); }
-  async *list(_filter?: FileFilter): AsyncIterable<FileHandle> { for (const s of [...this.files.values()]) yield this.handle(s); }
+  async *list(): AsyncIterable<FileHandle> { for (const s of [...this.files.values()]) yield this.handle(s); }
   putTemp(name: string, mimeType: MimeType, data: AsyncIterable<Uint8Array>): Promise<FileHandle> { return this.put(name, mimeType, data); }
 }
 
