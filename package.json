@@ -1,9 +1,5 @@
 {
   "name": "@matatbread/matbot-storage-copy",
-  "matbotRuntime": [
-    "node",
-    "browser"
-  ],
   "version": "1.0.0",
   "engines": {
     "node": ">=24.0.0"
@@ -15,6 +11,8 @@
   "keywords": [
     "matbot",
     "matbot-plugin",
+    "matbot-node",
+    "matbot-browser",
     "matbot-storage",
     "migration",
     "llm",
