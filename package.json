@@ -7,12 +7,11 @@
   "files": [
     "src"
   ],
-  "description": "Copy everything the live StorageBackend holds — every document namespace and every file — into another storage plugin's backend, idempotently, comparing content hashes and resolving conflicts by policy; optionally switch the machine onto it.",
+  "description": "Copy everything the live StorageBackend holds, documents and files, into another storage plugin's backend: idempotent, comparing content hashes, conflicts by policy. Can move the machine onto it. keywords:matbot-plugin-node keywords:matbot-plugin-browser",
   "keywords": [
     "matbot",
-    "matbot-plugin",
-    "matbot-node",
-    "matbot-browser",
+    "matbot-plugin-node",
+    "matbot-plugin-browser",
     "matbot-storage",
     "migration",
     "llm",
